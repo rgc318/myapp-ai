@@ -1,8 +1,18 @@
 # 内部 API 契约
 
-`erp-intent-v8` 的可空 `action_contract` 使用 `ai-action-contract-v1`，保留 execute_request/inquire/negate/clarify、原始 operations、target_count 和 has_preserve_targets，新增 `product_targets[]` 与 `preserve_product_targets[]`（各最多 20 项，每项 query + 当前原文连续 evidence）。商品 enable/disable/delete 仍识别为 `product_setup_draft` 意图，由 Backend 将完整契约路由到独立人工确认计划；模型不能直接执行、生成确认或把 delete/cancel/merge 改成 update。缺少完整目标或当前证据时 Backend 失败关闭。
+## 只读对话与重试范围（2026-12-24）
 
-`query_context_operations` 包含 reset 与 clear_fields。意图生成预算同步/异步均为 4096 completion tokens，以容纳多目标证据；这是输出上限，不是每次固定消耗。Backend/Orchestrator 必须同步升级 v8，旧 Prompt 版本请求仍按标准版本契约拒绝。Schema 测试覆盖目标/保留序列化、空字段、未知确认字段和超量目标。
+Frappe 的新只读入口复用现有 Agent 请求和工具协议。AgentEngine 提示模型承接上轮澄清，按连续历史裁剪，优先保留最近的原问题与回答。首步仅有一个已授权调用且其参数 JSON 无法解码、尚未产生工具结果、步数上限至少为 3 时，可占用下一步修正一次。无效参数不回传，未知字段、越权工具和多调用批次不走修正。
+
+单次 AgentEngine 调用的非流式决策与后续 SSE 建连共享最多一次瞬时重试，受 provider_max_attempts 进一步限制。仅限建立连接失败及可重试 HTTP 状态，读取超时和已开始的流均不重放。显式恢复会建立新的调用预算。该限制不覆盖独立模型代理内部重试或独立草稿服务。
+
+当前 `erp-intent-v9` 继承v8的可空 `action_contract`（`ai-action-contract-v1`），保留 execute_request/inquire/negate/clarify、原始 operations、target_count 和 has_preserve_targets，以及 `product_targets[]` 与 `preserve_product_targets[]`（各最多 20 项，每项 query + 当前原文连续 evidence）。商品 enable/disable/delete 仍识别为 `product_setup_draft` 意图，由 Backend 将完整契约路由到独立人工确认计划；模型不能直接执行、生成确认或把 delete/cancel/merge 改成 update。缺少完整目标或当前证据时 Backend 失败关闭。
+
+`query_context_operations` 包含 reset 与 clear_fields。意图生成预算同步/异步均为 4096 completion tokens，以容纳多目标证据；这是输出上限，不是每次固定消耗。Backend/Orchestrator版本兼容遵守下方协议协商规则。Schema 测试覆盖目标/保留序列化、空字段、未知确认字段和超量目标。
+
+v9新增 `product_search_scope: matching | catalog`，默认matching。仅用户明确浏览没有身份/属性/库存/价格/日期等筛选的启用可销售目录时使用catalog，例如“查询当前公司前3个在售商品，列出商品名称和单位”，同时product_query=null、terms/hypotheses为空、attributes各字段为空。目录按最近修改返回有权商品，不表示有库存、公司独占主档或完整目录；图片身份不清、匹配失败均不得改成catalog。Backend最终核对范围，不允许为填目录而丢弃筛选；显式目录切换不继承旧商品身份。
+
+`search_products`现为工具v3，严格Schema增加必填 `query_scope`。matching必须有非空query；catalog必须空query、空变体/假设/属性、match_mode=auto及空search_fields，范围不符在调用ERP前拒绝。旧内部调用缺scope默认matching。先升级Backend接收范围再启用新Runtime；新工具Schema/hash/Prompt使旧治理报告失效，须为同一不可变revision重新完成full gate，旧检查点也继续核对原版本，不可放宽恢复握手。
 
 模型 availability 请求支持 `mode: basic | full`，默认 full 兼容旧调用方。basic 只发最小 Chat/Embedding 请求，不探测工具、结构化或视觉；调用方必须保留已有能力快照，不将 basic 返回的能力默认值解释为“不支持”。full 保持原完整探测。后台队列、持久化、进度和取消归属 Backend，不在 Orchestrator 内保存任务。
 
@@ -99,7 +109,7 @@ Runtime Policy 的模型元数据保留原始 `last_health_status`，并以 Back
 
 `context` 只能由服务端加入，内容必须经过权限过滤和字段裁剪。模型文本不能作为商品编码、金额、库存、订单状态或权限判断的事实源。
 
-`POST /internal/v1/intent/parse` 使用 `erp-intent-v7` Prompt 和严格 JSON Schema，返回 `general / product_search / order_query / report_summary / sales_order_draft / purchase_order_draft / inventory_adjustment_draft / product_setup_draft`、置信度、商品核心查询词、明确线索、未确认身份假设、商品属性、单据实体、报表口径、日期、状态、排序、金额下限和数量。商品查询不再把整句机械复制为唯一关键词：`product_query` 保存扩大召回的核心词，`product_terms` 保存名称、品类、颜色、容量、规格、口味和包装等明确线索，`product_attributes` 分字段保存这些线索，`product_hypotheses` 只保存类似“红色可乐可能是可口可乐”的未确认联想。假设只参与候选排序，不能直接成为唯一商品事实。请求可以携带最多 4 张图片；图片商品查询仍优先提取可靠可见的条码、SKU、品牌加商品名或稳定商品名，只有外观类别而没有可靠身份时返回 `product_query=null` 并降低置信度。调用方可在服务端 `context.conversation_state` 中传入裁剪后的 `conversation-state-v2` 工作状态；当前消息优先，状态只用于解析省略和指代。Frappe 仍会在执行边界重新校验公司、权限和真实数据；接口不可用、超时、输出不合法或图片身份未解析时必须失败关闭或回退安全澄清。
+`POST /internal/v1/intent/parse` 使用 `erp-intent-v9` Prompt 和严格 JSON Schema，返回 `general / product_search / order_query / report_summary / sales_order_draft / purchase_order_draft / inventory_adjustment_draft / product_setup_draft`、置信度、商品核心查询词、明确线索、未确认身份假设、商品属性、单据实体、报表口径、日期、状态、排序、金额下限和数量。商品查询不再把整句机械复制为唯一关键词：`product_query` 保存扩大召回的核心词，`product_terms` 保存名称、品类、颜色、容量、规格、口味和包装等明确线索，`product_attributes` 分字段保存这些线索，`product_hypotheses` 只保存类似“红色可乐可能是可口可乐”的未确认联想。假设只参与候选排序，不能直接成为唯一商品事实。请求可以携带最多 4 张图片；图片商品查询仍优先提取可靠可见的条码、SKU、品牌加商品名或稳定商品名，只有外观类别而没有可靠身份时返回 `product_query=null` 并降低置信度。调用方可在服务端 `context.conversation_state` 中传入裁剪后的 `conversation-state-v2` 工作状态；当前消息优先，状态只用于解析省略和指代。Frappe 仍会在执行边界重新校验公司、权限和真实数据；接口不可用、超时、输出不合法或图片身份未解析时必须失败关闭或回退安全澄清。
 
 结构化意图与四类草稿的 Provider `strict json_schema` 会递归关闭额外字段，并把每个对象的全部属性列入 `required`（可空字段使用 `null` 表达未知），满足 OpenAI Responses 严格 Schema 契约；本地 Pydantic 同样拒绝未声明字段。只有 Provider 明确返回 HTTP 400 表示不支持该 Schema 能力时才降级到 Prompt 内嵌 Schema 的 JSON 模式，HTTP 5xx、超时和连接错误不会伪装成 Schema 兼容回退。
 
@@ -236,3 +246,7 @@ v5 订单命令的 `target.order_number/context_ref` 只定位原订单，`heade
 商品 Prompt 升级 `product-setup-draft-v8`，Backend runtime 期望版本必须同步。`ProductSetupPatchCandidate` 新增 nullable `prices[]`（最多40行）、nullable `uom_relations[]`（最多20条）、`pricing_unresolved[]`（最多10条）。每行价格保留用途、金额、单位、币种、explicit/inferred 和原文 evidence；每条数量关系表达 from_qty/from_uom = to_qty/to_uom，未知数量返回 null，禁止按售价比例推算。新生成使用明细，不用旧四个价格标量替代。未支持阶梯、有效期等条件必须进入 pricing_unresolved，不得静默丢弃。Standard Selling 同单位批发默认策略由 Backend 实施，模型不必重复生成。商品提取 completion 预算4096。真实业务校验/单位换算/确认执行仍由 Backend 负责。
 
 商品 Prompt `product-setup-draft-v9` 增加 `patch.nickname`，用于提取用户明确给出的内部称呼、俗称或区分性简称；昵称不能替代正式商品名称。明确清空昵称时通过 `patch.clear_fields=["nickname"]` 表达。Backend、Web 草稿编辑器和正式商品写接口必须同步保留该字段。
+
+## 2026-12-25 · Agent 时限
+
+内部流式 AgentRequest 可带 deadline_ms，值是 Unix 毫秒正整数，最多 13 位。仅由可信网关设置，不加入提示、事件或序列化后的请求。时钟须同步。策略解析前后检查过期，进入执行器时用剩余秒数和本机 Agent 上限的较小值设置单调时钟截止点。检查点读取、模型请求、工具和重试等待共享时限。重试还要满足原有错误类型、共享次数和剩余时间条件。流开始前超时返回 HTTP 504，流内用 AI_AGENT_DEADLINE_EXCEEDED 错误事件。旧请求未带此字段时沿用服务端时限。外部代理和同步策略查询仍可能独立超时。

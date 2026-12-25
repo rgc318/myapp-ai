@@ -219,6 +219,14 @@ class TestLiteLLMClient(TestCase):
 		self.assertIn(base64.b64encode(first).decode(), provider_messages[0]["content"][2]["image_url"]["url"])
 		self.assertIn(base64.b64encode(second).decode(), provider_messages[2]["content"][2]["image_url"]["url"])
 
+	def test_clarification_and_original_request_are_one_context_unit(self):
+		messages = [
+			{"role": "user", "content": "查最近五条订单"},
+			{"role": "assistant", "content": "销售还是采购？"},
+			{"role": "user", "content": "销售订单那"},
+		]
+		self.assertEqual(LiteLLMClient._message_units(messages), [messages[:2], messages[2:]])
+
 	def test_payload_context_budget_keeps_latest_turns_and_drops_old_history(self):
 		settings = Settings(
 			litellm_base_url="http://litellm.test", litellm_api_key="test-key",

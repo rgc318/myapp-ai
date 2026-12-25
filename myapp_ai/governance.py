@@ -197,6 +197,28 @@ def discover_models(settings: Settings, transport: httpx.BaseTransport | None = 
 	return [serialize(alias) for alias in dict.fromkeys(ordered_aliases) if alias]
 
 
+def valid_tool_probe(message: object) -> bool:
+	"""An echoed function name alone cannot establish tool-call support."""
+	if not isinstance(message, dict) or message.get("role") != "assistant":
+		return False
+	calls = message.get("tool_calls")
+	if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+		return False
+	call = calls[0]
+	if call.get("type") != "function" or not isinstance(call.get("id"), str) or not call["id"].strip():
+		return False
+	function = call.get("function")
+	if not isinstance(function, dict) or function.get("name") != "capability_probe":
+		return False
+	arguments = function.get("arguments")
+	if not isinstance(arguments, str) or len(arguments) > 512:
+		return False
+	try:
+		return json.loads(arguments, object_pairs_hook=list) == [("value", "ok")]
+	except ValueError:
+		return False
+
+
 def _probe_model(
 	settings: Settings,
 	model: dict,
@@ -284,11 +306,7 @@ def _probe_model(
 					)
 					tool_response.raise_for_status()
 					tool_message = (((tool_response.json().get("choices") or [{}])[0]).get("message") or {})
-					tool_calls = tool_message.get("tool_calls") or []
-					supports_tools = bool(
-						tool_calls
-						and ((tool_calls[0].get("function") or {}).get("name") == "capability_probe")
-					)
+					supports_tools = valid_tool_probe(tool_message)
 					if not supports_tools:
 						tool_error_code = "TOOL_CALL_NOT_RETURNED"
 				except httpx.HTTPStatusError as error:

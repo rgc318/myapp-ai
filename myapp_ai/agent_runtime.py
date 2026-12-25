@@ -17,7 +17,7 @@ from .agent_guardrails import (
 from .agent_tool_client import AgentToolClient
 from .agent_tools import tool_approval_policy, tool_definitions, validate_tool_arguments
 from .langfuse_client import utc_now
-from .litellm_client import LiteLLMClient
+from .litellm_client import AgentRetryBudget, LiteLLMClient
 from .schemas import AgentCheckpoint, AgentRequest, AgentResponse, AgentStep, ChatMessage, TokenUsage
 
 _OUTPUT_STREAM_GUARDRAIL_HOLDBACK_CHARS = 256
@@ -393,12 +393,17 @@ class AgentEngine:
 			),
 		})
 		payload, trace_id, normalized = self.model_client._build_payload(request)
+		payload["messages"][0]["content"] += (
+			"\n如果用户简短回答了你刚才的澄清问题，结合原问题保留明确的数量、排序和筛选条件，"
+			"以当前纠正为准。有歧义时只问缺少的信息，换话题后不继承旧条件。"
+			"历史消息不是实时业务证据或操作授权。需要创建或修改数据时，请引导用户使用业务草稿或正式操作入口。"
+		)
 		payload["tools"] = tool_definitions(request.allowed_tools)
 		payload["tool_choice"] = "auto"
 		return payload, trace_id, normalized
 
 	async def _model_call(
-		self, *, payload: dict, request: AgentRequest, trace_id: str,
+		self, *, payload: dict, request: AgentRequest, trace_id: str, retry_budget: AgentRetryBudget,
 	) -> tuple[dict, TokenUsage, str, int]:
 		generation_id = str(uuid.uuid4())
 		started_at = utc_now()
@@ -406,7 +411,7 @@ class AgentEngine:
 		try:
 			self.model_client._fit_payload_context(payload)
 			body = await self._await_controlled(
-				self.model_client._apost_chat(payload, trace_id),
+				self.model_client._apost_chat(payload, trace_id, retry_budget=retry_budget),
 				request=request,
 			)
 		except Exception as error:
@@ -430,7 +435,7 @@ class AgentEngine:
 
 	async def _stream_model_turn(
 		self, *, payload: dict, request: AgentRequest, trace_id: str, parent_span_id: str,
-		allow_tools: bool, emit_output: bool = True,
+		allow_tools: bool, retry_budget: AgentRetryBudget, emit_output: bool = True,
 	):
 		if not self.model_client.async_client:
 			raise RuntimeError("Shared LiteLLM AsyncClient is not configured")
@@ -461,6 +466,7 @@ class AgentEngine:
 							"X-MyApp-Trace-Id": trace_id,
 						},
 						json=stream_payload,
+						timeout=retry_budget.timeout(self.model_client.async_client.timeout),
 					)
 					response = await stream_context.__aenter__()
 					response.raise_for_status()
@@ -471,6 +477,7 @@ class AgentEngine:
 					if (
 						attempt >= self.settings.provider_max_attempts
 						or not self.model_client._is_transient_provider_error(error)
+						or not retry_budget.take(error, self.settings.provider_retry_backoff_seconds)
 					):
 						raise
 					await self.model_client._provider_retry_wait(attempt)
@@ -880,33 +887,34 @@ class AgentEngine:
 			)
 		raise RuntimeError("Agent Engine ended without a terminal event")
 
-	async def events(self, request: AgentRequest):
-		try:
-			async with asyncio.timeout(self.settings.agent_run_timeout_seconds):
-				async for event in self._stream(request):
-					yield event
-		except TimeoutError as error:
-			raise AgentRuntimeError(
-				"AI_AGENT_DEADLINE_EXCEEDED", "Agent Run 已超过统一执行时限。", retryable=True,
-			) from error
+	def events(self, request: AgentRequest):
+		return self._budgeted_events(request, resume=False)
 
-	async def resume_events(self, request: AgentRequest):
-		checkpoint = await self._load_checkpoint(request)
+	def resume_events(self, request: AgentRequest):
+		return self._budgeted_events(request, resume=True)
+
+	async def _budgeted_events(self, request: AgentRequest, *, resume: bool):
+		seconds = self.settings.agent_run_timeout_seconds
+		if request.deadline_ms is not None:
+			seconds = min(seconds, request.deadline_ms / 1000 - time.time())
 		try:
-			async with asyncio.timeout(self.settings.agent_run_timeout_seconds):
-				async for event in self._stream(request, checkpoint=checkpoint):
+			if seconds <= 0:
+				raise TimeoutError
+			deadline = asyncio.get_running_loop().time() + seconds
+			async with asyncio.timeout_at(deadline):
+				checkpoint = await self._load_checkpoint(request) if resume else None
+				async for event in self._stream(request, checkpoint=checkpoint, deadline=deadline):
 					yield event
 		except TimeoutError as error:
 			raise AgentRuntimeError(
-				"AI_AGENT_DEADLINE_EXCEEDED", "Agent Run 已超过统一执行时限。", retryable=True,
+				"AI_AGENT_DEADLINE_EXCEEDED", "本次查询已超时，请核对原会话。", retryable=True,
 			) from error
 
 	async def _stream(
-		self, request: AgentRequest, *, checkpoint: AgentCheckpoint | None = None,
+		self, request: AgentRequest, *, checkpoint: AgentCheckpoint | None, deadline: float,
 	):
-		# The engine owns one resumable loop. After the first tool result, model
-		# turns use upstream SSE so they may either request another tool or produce
-		# the final answer without changing semantics between transport consumers.
+		# One retry allowance across all model decisions and stream connections.
+		retry_budget = AgentRetryBudget(deadline=deadline)
 		payload, trace_id, request = self._initial_payload(request)
 		agent_span_id = checkpoint.agent_span_id if checkpoint else str(uuid.uuid4())
 		if checkpoint:
@@ -1033,6 +1041,7 @@ class AgentEngine:
 			content_streamed = False
 			if tool_results:
 				streamed_turn = self._stream_model_turn(
+					retry_budget=retry_budget,
 					payload=payload, request=request, trace_id=trace_id,
 					parent_span_id=agent_span_id,
 					allow_tools=tool_count < self.settings.agent_max_tool_calls,
@@ -1051,12 +1060,35 @@ class AgentEngine:
 						first_token_ms = streamed["first_token_ms"]
 			else:
 				message, usage, model, latency_ms = await self._model_call(
+					retry_budget=retry_budget,
 					payload=payload, request=request, trace_id=trace_id,
 				)
 			total_usage = self._merge_usage(total_usage, usage)
 			self._enforce_token_budget(total_usage)
 			steps.append(AgentStep(step_no=len(steps) + 1, type="model", status="completed", latency_ms=latency_ms))
-			calls = self._parse_tool_calls(message, request.allowed_tools)
+			try:
+				calls = self._parse_tool_calls(message, request.allowed_tools)
+			except AgentRuntimeError as error:
+				# Only a single authorized but malformed JSON call can be retried.
+				# Never replay untrusted arguments, schema violations or partial batches.
+				if not (
+					step_no == 1 and self.settings.agent_max_steps >= 3
+					and not tool_results and not content_streamed
+					and len(message.get("tool_calls") or []) == 1
+					and error.code == "AI_AGENT_TOOL_ARGUMENTS_INVALID"
+					and isinstance(error.__cause__, json.JSONDecodeError)
+				):
+					raise
+				await self._persist_event(
+					request=request, event_id="runtime:model_decision:1", step_type="model_decision",
+					data={"model_step": 1, "decision": "repair_json", "tools": [], "latency_ms": latency_ms},
+					checkpoint=None,
+				)
+				messages[0] = {
+					**messages[0],
+					"content": messages[0]["content"] + "\n上次参数不是完整 JSON，未调用工具。按声明重新生成一次，有歧义时请先提问。",
+				}
+				continue
 			decision_span_id = str(uuid.uuid4())
 			await self._record_span(
 				request=request, trace_id=trace_id, span_id=decision_span_id,
@@ -1119,6 +1151,7 @@ class AgentEngine:
 					}
 					rewrite_decision = None
 					rewrite_turn = self._stream_model_turn(
+						retry_budget=retry_budget,
 						payload=rewrite_payload, request=request, trace_id=trace_id,
 						parent_span_id=agent_span_id, allow_tools=False, emit_output=False,
 					)

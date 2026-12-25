@@ -145,6 +145,7 @@ class IntentParseCandidate(BaseModel):
 	]
 	confidence: float = Field(ge=0, le=1)
 	product_query: str | None = Field(max_length=200)
+	product_search_scope: Literal["matching", "catalog"] = "matching"
 	product_terms: list[str] = Field(default_factory=list, max_length=8)
 	product_hypotheses: list[str] = Field(default_factory=list, max_length=5)
 	product_attributes: ProductSearchAttributes = Field(default_factory=ProductSearchAttributes)
@@ -480,6 +481,8 @@ class ChatResponse(RuntimeResponseMetadata):
 
 
 class AgentRequest(ChatRequest):
+	# Absolute ERP cutoff, excluded from model payloads and durable checkpoints.
+	deadline_ms: int | None = Field(default=None, strict=True, gt=0, le=9999999999999, exclude=True)
 	run_id: str = Field(min_length=1, max_length=140)
 	company: str = Field(min_length=1, max_length=140)
 	capability_token: str = Field(min_length=32, max_length=200)

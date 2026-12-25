@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import TestCase
@@ -57,12 +58,45 @@ class TestMain(TestCase):
 		finally:
 			app.dependency_overrides.clear()
 
+	def test_stream_agent_deadline_and_lease_cleanup(self):
+		path = "/internal/v1/agent/run/stream"
+		headers = {"Authorization": "Bearer service-token"}
+		payload = {
+			"messages": [{"role": "user", "content": "查询商品"}],
+			"user": "user@example.com", "company": "Demo Company", "run_id": "AI-RUN-1",
+			"capability_token": "x" * 40, "allowed_tools": ["search_products"], "deadline_ms": 1,
+		}
+		guard = Mock()
+		guard.select_and_acquire.return_value = SimpleNamespace(model_alias="erp-fast-chat", fallback_reason=None)
+
+		async def stream(request):
+			self.assertEqual(request.deadline_ms, payload["deadline_ms"])
+			yield {"type": "started"}
+			raise httpx.ReadTimeout("private")
+
+		with (
+			patch("myapp_ai.main._resolve_governed_policy", return_value=_policy()) as resolve,
+			patch("myapp_ai.main._runtime_guard", return_value=guard),
+			patch("myapp_ai.main.AgentRuntime") as runtime,
+		):
+			expired = self.client.post(path, headers=headers, json=payload)
+			self.assertEqual(expired.status_code, 504)
+			resolve.assert_not_called()
+			payload["deadline_ms"] = int(time.time() * 1000) + 5000
+			runtime.return_value.stream.side_effect = stream
+			response = self.client.post(path, headers=headers, json=payload)
+			self.assertEqual(response.status_code, 200, response.text)
+			self.assertIn("AI_AGENT_DEADLINE_EXCEEDED", response.text)
+			self.assertNotIn("private", response.text)
+			self.assertNotIn("deadline_ms", response.text)
+			guard.release.assert_called_once()
+
 	def test_health_exposes_effective_prompt_versions(self):
 		payload = health(SimpleNamespace(app=app), _settings())
 
 		self.assertEqual(payload["protocol_version"], "ai-runtime-contract-v1")
 		self.assertEqual(payload["prompt_versions"]["general"], "erp-readonly-v11")
-		self.assertEqual(payload["prompt_versions"]["intent_parse"], "erp-intent-v8")
+		self.assertEqual(payload["prompt_versions"]["intent_parse"], "erp-intent-v9")
 		self.assertEqual(payload["prompt_versions"]["sales_order_draft"], "sales-order-draft-v5")
 		self.assertEqual(payload["prompt_versions"]["product_setup_draft"], "product-setup-draft-v9")
 		self.assertEqual(payload["runtime_revision"], "unversioned")

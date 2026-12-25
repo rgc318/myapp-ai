@@ -11,6 +11,7 @@ from myapp_ai.governance import (
 	VISION_PROBES,
 	check_model_availability,
 	discover_models,
+	valid_tool_probe,
 	validate_policy,
 	validate_vector_release,
 )
@@ -65,6 +66,17 @@ def _gate_report(
 
 
 class TestGovernance(TestCase):
+	def test_tool_capability_requires_one_valid_call_with_exact_arguments(self):
+		function = {"name": "capability_probe", "arguments": '{"value":"ok"}'}
+		call = {"type": "function", "id": "test", "function": function}
+		message = {"role": "assistant", "tool_calls": [call]}
+		self.assertTrue(valid_tool_probe(message))
+		for args in ("{}", "bad", '{"value":"ok","other":1}', '{"value":"bad","value":"ok"}', None):
+			malformed = {**call, "function": {**function, "arguments": args}}
+			self.assertFalse(valid_tool_probe({**message, "tool_calls": [malformed]}))
+		for calls in (None, [], [call, call], [{**call, "id": ""}], [None]):
+			self.assertFalse(valid_tool_probe({**message, "tool_calls": calls}))
+
 	def test_basic_mode_only_probes_connectivity(self):
 		requests = []
 		def handler(request):
@@ -388,3 +400,38 @@ class TestGovernance(TestCase):
 
 		self.assertTrue(result["release_gate_eligible"])
 		self.assertEqual(result["errors"], [])
+
+
+class TestSyntheticProbe(TestCase):
+	def test_two_rounds_require_exact_echo_and_stream_termination(self):
+		from myapp_ai.tool_probe import probe
+
+		for mode in ("ok", "missing_done", "wrong", "bad_id", "timeout"):
+			with self.subTest(mode=mode):
+				requests = []
+
+				def handler(request):
+					requests.append(request)
+					if mode == "timeout":
+						raise httpx.ReadTimeout("secret")
+					payload = json.loads(request.content)
+					if not payload["stream"]:
+						return httpx.Response(200, json={"choices": [{
+							"finish_reason": "tool_calls", "message": {
+								"role": "assistant", "tool_calls": [{
+									"id": "" if mode == "bad_id" else "id1", "type": "function",
+									"function": {"name": "capability_probe", "arguments": '{"value":"ok"}'},
+								}],
+							},
+						}]})
+					tool = payload["messages"][-1]
+					self.assertEqual(tool["tool_call_id"], "id1")
+					content = "secret" if mode == "wrong" else tool["content"]
+					event = {"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}
+					body = f"data: {json.dumps(event)}\n\n"
+					return httpx.Response(200, text=body if mode == "missing_done" else body + "data: [DONE]\n\n")
+
+				report = probe(_settings(), "synthetic", httpx.MockTransport(handler))
+				self.assertEqual(report["passed"], mode == "ok")
+				self.assertEqual(len(requests), 1 if mode in ("bad_id", "timeout") else 2)
+				self.assertNotIn("secret", str(report))

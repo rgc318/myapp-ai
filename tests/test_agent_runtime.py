@@ -11,7 +11,7 @@ from myapp_ai.agent_runtime import AgentEngine, AgentRuntime
 from myapp_ai.agent_tool_client import AgentToolClient
 from myapp_ai.agent_tools import TOOL_REGISTRY, validate_tool_arguments
 from myapp_ai.config import Settings
-from myapp_ai.litellm_client import LiteLLMClient
+from myapp_ai.litellm_client import AgentRetryBudget, LiteLLMClient
 from myapp_ai.schemas import AgentCheckpoint, AgentRequest, AgentResponse, AgentStep, ChatMessage, TokenUsage
 
 
@@ -1250,6 +1250,26 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 			))
 		self.assertEqual(raised.exception.code, "AI_AGENT_TOOL_UNAUTHORIZED")
 
+	async def test_malformed_json_gets_one_budgeted_repair_before_tool_execution(self):
+		settings = _settings()
+		broken = _tool_call_response("broken", "search_products", {})
+		broken["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = '{"private_marker":'
+		self.model_responses.insert(0, broken)
+		runtime = AgentRuntime(
+			LiteLLMClient(settings, async_client=self.model_http, langfuse_client=AsyncMock()),
+			AgentToolClient(settings, async_client=self.tool_http),
+		)
+		result = await runtime.run(AgentRequest(
+			messages=[ChatMessage(role="user", content="查询带莫字的商品")],
+			user="user@example.com", company="Demo Company", run_id="AI-RUN-1",
+			capability_token="x" * 40, allowed_tools=["search_products"],
+		))
+		self.assertEqual(len(self.model_requests), 3)
+		self.assertIn("重新生成一次", self.model_requests[1]["messages"][0]["content"])
+		self.assertNotIn("private_marker", json.dumps(self.model_requests[1]))
+		self.assertEqual(len(result.tool_calls), 1)
+		self.assertEqual(result.usage.total_tokens, 138)
+
 	async def test_rejects_tool_arguments_outside_versioned_schema(self):
 		arguments = json.loads(
 			self.model_responses[0]["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
@@ -1306,7 +1326,7 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 		settings = replace(_settings(), agent_cancel_poll_seconds=0.01, agent_run_timeout_seconds=1)
 		model_client = LiteLLMClient(settings, async_client=self.model_http, langfuse_client=AsyncMock())
 
-		async def delayed_model(_payload, _trace_id):
+		async def delayed_model(_payload, _trace_id, *, retry_budget):
 			await asyncio.sleep(1)
 			return {}
 
@@ -1325,11 +1345,42 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 		self.assertEqual(raised.exception.code, "AI_RUN_CANCELLED")
 		tool_client.get_run_control.assert_awaited()
 
+	async def test_gateway_expiry_skips_model_and_checkpoint_loading(self):
+		model = LiteLLMClient(_settings(), async_client=self.model_http, langfuse_client=AsyncMock())
+		model._apost_chat = AsyncMock()
+		tools = AsyncMock(spec=AgentToolClient)
+		engine = AgentEngine(model, tools)
+		engine._load_checkpoint = AsyncMock()
+		request = AgentRequest(
+			messages=[ChatMessage(role="user", content="查询商品")],
+			user="user@example.com", company="Demo Company", run_id="AI-RUN-1",
+			capability_token="x" * 40, allowed_tools=["search_products"], deadline_ms=1,
+		)
+		self.assertNotIn("deadline_ms", request.model_dump())
+		for call in (engine.run, engine.resume):
+			with self.assertRaises(AgentRuntimeError) as raised:
+				await call(request)
+			self.assertEqual(raised.exception.code, "AI_AGENT_DEADLINE_EXCEEDED")
+		model._apost_chat.assert_not_awaited()
+		engine._load_checkpoint.assert_not_awaited()
+
+	async def test_deadline_caps_http_and_does_not_retry_without_time(self):
+		configured = httpx.Timeout(60, connect=0.1, pool=0.2)
+		now = asyncio.get_running_loop().time()
+		budget = AgentRetryBudget(deadline=now + 1)
+		capped = budget.timeout(configured)
+		self.assertEqual(capped.connect, 0.1)
+		self.assertEqual(capped.pool, 0.2)
+		self.assertLessEqual(capped.read, 1)
+		self.assertFalse(budget.take(httpx.ConnectError("connect"), 0.25))
+		with self.assertRaises(TimeoutError):
+			AgentRetryBudget(deadline=now).timeout(configured)
+
 	async def test_run_deadline_interrupts_in_flight_model_request(self):
 		settings = replace(_settings(), agent_cancel_poll_seconds=1, agent_run_timeout_seconds=0.01)
 		model_client = LiteLLMClient(settings, async_client=self.model_http, langfuse_client=AsyncMock())
 
-		async def delayed_model(_payload, _trace_id):
+		async def delayed_model(_payload, _trace_id, *, retry_budget):
 			await asyncio.sleep(1)
 			return {}
 
@@ -1348,7 +1399,7 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 		settings = replace(_settings(), agent_cancel_poll_seconds=0.01, agent_run_timeout_seconds=1)
 		model_client = LiteLLMClient(settings, async_client=self.model_http, langfuse_client=AsyncMock())
 
-		async def delayed_model(_payload, _trace_id):
+		async def delayed_model(_payload, _trace_id, *, retry_budget):
 			await asyncio.sleep(1)
 			return {}
 
@@ -1389,6 +1440,23 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 		self.assertIsNotNone(completed["first_token_ms"])
 		self.assertEqual(self.checkpoint_state["stage"], "output_guardrail")
 		self.assertEqual(self.checkpoint_state["final_content"], "找到商品迪莫。")
+
+	async def test_model_and_stream_share_one_transient_retry(self):
+		self.model_responses.insert(0, {"_status_code": 503})
+		self.model_responses.insert(2, {"_status_code": 503})
+		settings = _settings()
+		runtime = AgentRuntime(
+			LiteLLMClient(settings, async_client=self.model_http, langfuse_client=AsyncMock()),
+			AgentToolClient(settings, async_client=self.tool_http),
+		)
+		with self.assertRaises(httpx.HTTPStatusError):
+			await runtime.run(AgentRequest(
+				messages=[ChatMessage(role="user", content="查询商品")],
+				user="user@example.com", company="Demo Company", run_id="AI-RUN-RETRY",
+				capability_token="x" * 40, allowed_tools=["search_products"],
+			))
+		self.assertEqual(len(self.model_requests), 3)
+		self.assertEqual(len(self.model_responses), 1)
 
 	async def test_grounded_final_answer_retries_transient_stream_open_failure(self):
 		self.model_responses.insert(1, {"_status_code": 503})

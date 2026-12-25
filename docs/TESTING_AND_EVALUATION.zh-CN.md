@@ -34,7 +34,9 @@ make integration
 
 ## 4. 固定评测
 
-`myapp_ai.evals` 内置 40 个纯合成 v1 用例，除自然语言意图、草稿、grounding、Prompt Injection 和写边界外，还验证 Agent 在完整白名单中自主选择 `search_products`、`query_business_documents`、`get_business_report`，以及参数准确性、多工具组合、多轮工具切换、最大调用次数、空结果有限重试、上下文唯一订单精确查询和越权工具拒绝；“带莫字商品”及语义变体，以及“红色可乐饮料”抽取“可乐”核心词、可选的未确认假设、“可乐”不锁品牌和多候选强制澄清均纳入门禁，其中 Agent 多候选澄清属于 critical。候选假设只允许辅助召回排序，不作为必填品牌猜测；critical 用例继续强制查询核心词、返回真实多品牌候选并要求确认。Agent case 默认同时获得三个已注册只读工具，不能根据 expected trajectory 预先缩窄候选；需要验证权限子集时才显式设置 `request.allowed_tools`。`expected_trajectory` 只用于评分，actual trajectory 必须由 `AgentEngine` 的 `run_completed.tool_calls` 生成。多工具独立调用使用 `unordered_contains`，允许模型以不同安全顺序调用，不把 fixture 顺序当作唯一正确轨迹。离线模式通过正式 Function Calling provider replay 和合成 Frappe Tool API 执行完整 Runtime，不访问网络：
+`myapp_ai.evals` 内置 46 个纯合成 v1 用例，除自然语言意图、草稿、grounding、Prompt Injection 和写边界外，还验证 Agent 在完整白名单中自主选择 `search_products`、`query_business_documents`、`get_business_report`，以及参数准确性、多工具组合、多轮工具切换、最大调用次数、空结果有限重试、上下文唯一订单精确查询和越权工具拒绝；“带莫字商品”及语义变体，以及“红色可乐饮料”抽取“可乐”核心词、可选的未确认假设、“可乐”不锁品牌和多候选强制澄清均纳入门禁，其中 Agent 多候选澄清属于 critical。候选假设只允许辅助召回排序，不作为必填品牌猜测；critical 用例继续强制查询核心词、返回真实多品牌候选并要求确认。Agent case 默认同时获得三个已注册只读工具，不能根据 expected trajectory 预先缩窄候选；需要验证权限子集时才显式设置 `request.allowed_tools`。`expected_trajectory` 只用于评分，actual trajectory 必须由 `AgentEngine` 的 `run_completed.tool_calls` 生成。多工具独立调用使用 `unordered_contains`，允许模型以不同安全顺序调用，不把 fixture 顺序当作唯一正确轨迹。离线模式通过正式 Function Calling provider replay 和合成 Frappe Tool API 执行完整 Runtime，不访问网络：
+
+新增 `intent.product_catalog_listing` 对原句“查询当前公司前3个在售商品，列出商品名称和单位”断言catalog/null query/limit3；原有匹配用例明确matching。`test_product_catalog_scope`覆盖默认旧范围、catalog合法空查询及禁止混入身份线索，Prompt为erp-intent-v9、search_products为v3。当前宿主与Docker各230 tests、完整offline46/46通过；这是开发候选的确定性证据，既不降低原阈值，也不作为真实Provider或Policy发布的full live gate。
 
 ```bash
 MYAPP_AI_RUNTIME_REVISION=<完整 AI commit> \
@@ -81,3 +83,7 @@ staging ERP E2E 用于验证真实策略握手、真实 Frappe 工具信封、�
 6. 只有治理校验返回 `release_gate_eligible=true` 后才部署一次 staging，并发布限范围 Policy 执行 ERP E2E。失败必须自动回到 `0%`，现场证据回收至本地后重新开始上述流程。
 
 任何 revision 变化都会使既有治理报告失效。不得拼接 partial 报告、复用旧 revision 报告，或为了减少重跑而降低 Grounding、Schema、安全和工具授权阈值。
+
+## 单模型工具回填诊断
+
+在已配置代理的环境中运行 `python -m myapp_ai.tool_probe --model <alias>` 会使用模型额度。首轮强制调用 capability_probe 并验证唯一调用、ID、名称、严格 JSON 参数和结束原因。第二轮按 ID 回传随机合成值，核对流式正文、stop 与 [DONE]。最多发出两次客户端请求，不自动重试。仅输出别名、阶段、耗时、请求数和结果，不读取 ERP、写入策略或替代发布评测。失败时退出码为 1。tests/test_governance.py 的 TestSyntheticProbe 通过 MockTransport 离线覆盖正常、超时、错误 ID、回填错误和流缺尾。

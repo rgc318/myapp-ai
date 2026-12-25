@@ -6,17 +6,18 @@ from .agent_guardrails import AgentRuntimeError
 
 TOOL_REGISTRY = {
 	"search_products": {
-		"version": "v2",
+		"version": "v3",
 		"approval": {"required": False, "risk_level": "L1_READ_ONLY"},
 		"type": "function",
 		"function": {
 			"name": "search_products",
-			"description": "在当前用户与公司权限范围内进行商品关键词与语义混合查询。不要机械复制整句：query 填核心商品词，query_variants 填明确线索，hypotheses 填未确认但合理的身份联想，attributes 保存品牌、品类、颜色、口味、规格、容量和包装线索。模糊结果由工具返回候选并要求用户确认，不能擅自选择第一条。首次空结果时可修正一次，第二次必须停止。",
+			"description": "在当前用户与公司权限范围内查询商品。query_scope=matching默认按关键词与语义匹配：query填核心商品词，query_variants填明确线索，hypotheses保留未确认身份，attributes保存明确属性。只有用户明确浏览无身份/库存/价格/日期等筛选的在售商品目录时用catalog，query必须空，线索列表/字段空，match_mode=auto/search_fields=[]；按资料最近修改返回启用可销售主档，在售不代表库存非零或公司独占。图片不明确或匹配失败不得改catalog。模糊匹配须用户确认，不擅自选第一条；首次空结果可修正一次，第二次停止。",
 			"strict": True,
 			"parameters": {
 				"type": "object",
 				"properties": {
-					"query": {"type": "string", "minLength": 1, "maxLength": 500, "description": "核心商品召回词，例如‘红色可乐饮料’应优先传‘可乐’。"},
+					"query": {"type": "string", "maxLength": 500, "description": "matching填核心商品召回词，catalog必须空字符串。"},
+					"query_scope": {"type": "string", "enum": ["matching", "catalog"]},
 					"query_variants": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 140}, "maxItems": 8},
 					"hypotheses": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 140}, "maxItems": 5},
 					"attributes": {
@@ -41,7 +42,7 @@ TOOL_REGISTRY = {
 					},
 					"limit": {"type": "integer", "minimum": 1, "maximum": 8},
 				},
-				"required": ["query", "query_variants", "hypotheses", "attributes", "match_mode", "search_fields", "limit"],
+				"required": ["query", "query_scope", "query_variants", "hypotheses", "attributes", "match_mode", "search_fields", "limit"],
 				"additionalProperties": False,
 			},
 		},
@@ -183,6 +184,7 @@ def validate_tool_arguments(tool: str, arguments: dict) -> dict:
 		# Replay records and in-flight v1 model calls remain valid during a rolling
 		# deployment; new strict tool definitions always emit these fields.
 		arguments = {
+			"query_scope": "matching",
 			"query_variants": [],
 			"hypotheses": [],
 			"attributes": {
@@ -192,4 +194,12 @@ def validate_tool_arguments(tool: str, arguments: dict) -> dict:
 			**arguments,
 		}
 	_validate_schema(arguments, definition["function"]["parameters"], path=tool)
+	if tool == "search_products":
+		catalog = arguments["query_scope"] == "catalog"
+		if (not catalog and not arguments["query"].strip()) or (catalog and (
+			arguments["query"].strip() or arguments["query_variants"] or arguments["hypotheses"]
+			or any(v not in (None, "") for v in arguments["attributes"].values())
+			or arguments["match_mode"] != "auto" or arguments["search_fields"]
+		)):
+			raise AgentRuntimeError("AI_AGENT_TOOL_ARGUMENTS_INVALID", "商品目录和匹配条件不一致。")
 	return arguments

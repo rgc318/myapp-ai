@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import json
+import time
 from dataclasses import replace
 from functools import lru_cache
 
@@ -1159,6 +1160,13 @@ async def stream_agent(
 	clients: RuntimeHttpClients = Depends(get_runtime_http_clients),
 	resume: bool = False,
 ) -> StreamingResponse:
+	def check_deadline():
+		if request.deadline_ms is not None and request.deadline_ms <= time.time() * 1000:
+			raise HTTPException(status_code=504, detail={
+				"code": "AI_AGENT_DEADLINE_EXCEEDED", "message": "本次查询已超时，请核对原会话。",
+			})
+
+	check_deadline()
 	request = _validated_prompt_request(
 		request, schema_family="agent", require_prompt_match=resume,
 	)
@@ -1171,6 +1179,7 @@ async def stream_agent(
 		)
 	except RuntimeError as error:
 		raise HTTPException(status_code=503, detail={"code": "AI_RUNTIME_POLICY_UNAVAILABLE", "message": str(error)}) from error
+	check_deadline()
 	policy = _with_requested_model(policy, request)
 	policy = _with_scenario_eligible_models(policy, request, require_tools=True)
 	policy = _with_required_modalities(policy, request)
@@ -1245,6 +1254,11 @@ async def stream_agent(
 				"type": "error", "code": error.code, "message": str(error),
 				"retryable": error.retryable,
 			}
+			yield f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
+		except httpx.TimeoutException:
+			await _thread_call(guard.release, lease, actual_usage={"model_cost": _model_cost(policy, lease.model_alias)}, success=False, provider_failure=True)
+			released = True
+			event = {"type": "error", "code": "AI_AGENT_DEADLINE_EXCEEDED", "message": "本次查询已超时，请核对原会话。"}
 			yield f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
 		except httpx.HTTPStatusError:
 			await _thread_call(guard.release, lease, actual_usage={"model_cost": _model_cost(policy, lease.model_alias)}, success=False, provider_failure=True)

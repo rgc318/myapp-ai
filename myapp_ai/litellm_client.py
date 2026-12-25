@@ -6,6 +6,7 @@ import json
 import math
 import re
 import uuid
+from dataclasses import dataclass
 
 import httpx
 
@@ -49,6 +50,37 @@ def _strict_response_schema(schema_class) -> dict:
 
 	normalize(schema)
 	return schema
+
+
+@dataclass
+class AgentRetryBudget:
+	"""One transport retry shared by all model steps in a single invocation."""
+
+	deadline: float
+	remaining: int = 1
+
+	def seconds_left(self) -> float:
+		return self.deadline - asyncio.get_running_loop().time()
+
+	def timeout(self, configured: httpx.Timeout) -> httpx.Timeout:
+		left = self.seconds_left()
+		if left <= 0:
+			raise TimeoutError
+		return httpx.Timeout(**{
+			key: min(seconds, left) if seconds is not None else left
+			for key, seconds in configured.as_dict().items()
+		})
+
+	def take(self, error: Exception, backoff: float) -> bool:
+		# Do not spend the final second on another connection attempt.
+		if self.seconds_left() <= backoff + 1:
+			return False
+		# Once a request might have reached the model, a read timeout or a
+		# broken stream is ambiguous. Never regenerate it automatically.
+		if not self.remaining or not isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.HTTPStatusError)):
+			return False
+		self.remaining -= 1
+		return True
 
 
 class LiteLLMClient:
@@ -155,6 +187,11 @@ class LiteLLMClient:
 			message = messages[index]
 			unit = [message]
 			index += 1
+			# Keep a prior question and its clarification together during truncation.
+			if (message.get("role") == "user" and index + 1 < len(messages)
+				and messages[index].get("role") == "assistant" and not messages[index].get("tool_calls")):
+				unit.append(messages[index])
+				index += 1
 			if message.get("role") == "assistant" and message.get("tool_calls"):
 				while index < len(messages) and messages[index].get("role") == "tool":
 					unit.append(messages[index])
@@ -185,7 +222,7 @@ class LiteLLMClient:
 		for unit in reversed(units):
 			cost = sum(self._estimate_tokens(message) for message in unit)
 			if selected and used + cost > available:
-				continue
+				break
 			if not selected and cost > available:
 				raise RuntimeError("Latest conversation turn exceeds the context-token budget")
 			selected.append(unit)
@@ -826,7 +863,7 @@ class LiteLLMClient:
 		if delay > 0:
 			await asyncio.sleep(delay)
 
-	async def _apost_chat(self, payload: dict, trace_id: str) -> dict:
+	async def _apost_chat(self, payload: dict, trace_id: str, *, retry_budget: AgentRetryBudget | None = None) -> dict:
 		if not self.async_client:
 			raise RuntimeError("Shared LiteLLM AsyncClient is not configured")
 		for attempt in range(1, self.settings.provider_max_attempts + 1):
@@ -838,6 +875,7 @@ class LiteLLMClient:
 						"Content-Type": "application/json",
 						"X-MyApp-Trace-Id": trace_id,
 					},
+					timeout=retry_budget.timeout(self.async_client.timeout) if retry_budget else self.async_client.timeout,
 					json=payload,
 				)
 				response.raise_for_status()
@@ -846,6 +884,7 @@ class LiteLLMClient:
 				if (
 					attempt >= self.settings.provider_max_attempts
 					or not self._is_transient_provider_error(error)
+					or (retry_budget is not None and not retry_budget.take(error, self.settings.provider_retry_backoff_seconds))
 				):
 					raise
 				await self._provider_retry_wait(attempt)
