@@ -228,6 +228,15 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 			"ambiguous",
 		)
 
+	def test_receivable_totals_distinguish_currency_and_invoice_count(self):
+		results = [{"status": "ok", "model_context": {"receivable_summary": {
+			"customer_count": 1, "invoice_count": 6, "totals": [{"balance": "3780.00", "currency": "CNY"}],
+		}}}]
+		check_agent_grounding("1 位客户，6 张发票，未结合计 3,780.00 元。", tool_results=results, company="Demo")
+		for claim in ("合计 6 元", "未结合计 3,790.00 元", "3780.00 张发票", "3780 位客户"):
+			with self.subTest(claim=claim), self.assertRaises(AgentRuntimeError):
+				check_agent_grounding(claim, tool_results=results, company="Demo")
+
 	def test_grounding_guardrail_rejects_fake_identifier_amount_inventory_status_and_company(self):
 		tool_results = [{
 			"model_context": {
@@ -878,7 +887,8 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 						for chunk in chunks if chunk
 					]
 				lines.append(f"data: {json.dumps({'choices': [], 'usage': provider_response['usage']})}")
-				lines.append("data: [DONE]")
+				if not provider_response.get("_truncated"):
+					lines.append("data: [DONE]")
 				return httpx.Response(200, text="\n\n".join(lines) + "\n\n")
 			return httpx.Response(200, json=provider_response)
 
@@ -1440,6 +1450,41 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 		self.assertIsNotNone(completed["first_token_ms"])
 		self.assertEqual(self.checkpoint_state["stage"], "output_guardrail")
 		self.assertEqual(self.checkpoint_state["final_content"], "找到商品迪莫。")
+
+	async def test_truncated_grounded_stream_never_completes_or_replays(self):
+		self.model_responses[1]["_truncated"] = True
+		settings = _settings()
+		runtime = AgentRuntime(
+			LiteLLMClient(settings, async_client=self.model_http, langfuse_client=AsyncMock()),
+			AgentToolClient(settings, async_client=self.tool_http),
+		)
+		events = []
+		with self.assertRaises(AgentRuntimeError) as raised:
+			async for event in runtime.stream(AgentRequest(
+				messages=[ChatMessage(role="user", content="查询商品")],
+				user="user@example.com", company="Demo Company", run_id="AI-RUN-CUT",
+				capability_token="x" * 40, allowed_tools=["search_products"],
+			)):
+				events.append(event["type"])
+		self.assertEqual(raised.exception.code, "AI_STREAM_INCOMPLETE")
+		self.assertNotIn("completed", events)
+		self.assertNotIn("message_delta", events)
+		self.assertEqual(len(self.model_requests), 2)
+
+	async def test_retry_after_obeys_cooldown_and_remaining_time(self):
+		client = LiteLLMClient(_settings(), async_client=self.model_http, langfuse_client=AsyncMock())
+		for hint, seconds, expected in [("2", 10, True), ("2", 2, False), ("60", 90, False), ("bad", 10, False)]:
+			budget = AgentRetryBudget(deadline=asyncio.get_running_loop().time() + seconds)
+			response = httpx.Response(429, headers={"Retry-After": hint}, request=httpx.Request("POST", "https://example.test"))
+			with self.assertRaises(httpx.HTTPStatusError) as caught:
+				response.raise_for_status()
+			with patch("myapp_ai.litellm_client.asyncio.sleep", new=AsyncMock()) as sleep:
+				self.assertEqual(await client._wait_for_retry(caught.exception, 1, budget), expected)
+				if expected:
+					sleep.assert_awaited_once_with(2)
+				else:
+					sleep.assert_not_awaited()
+				self.assertEqual(budget.remaining, int(not expected))
 
 	async def test_model_and_stream_share_one_transient_retry(self):
 		self.model_responses.insert(0, {"_status_code": 503})

@@ -5,8 +5,10 @@ import hashlib
 import json
 import math
 import re
+import time
 import uuid
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 
 import httpx
 
@@ -50,6 +52,36 @@ def _strict_response_schema(schema_class) -> dict:
 
 	normalize(schema)
 	return schema
+
+
+class IncompleteStream(RuntimeError):
+	"""No reliable provider termination or an explicitly interrupted generation."""
+
+
+@dataclass
+class StreamTermination:
+	done: bool = False
+	reason: str | None = None
+
+	def observe(self, chunk: dict) -> None:
+		if not isinstance(chunk, dict) or chunk.get("error"):
+			raise IncompleteStream
+		choices = chunk.get("choices") or []
+		if not choices:
+			return
+		if self.reason or len(choices) != 1 or not isinstance(choices[0], dict):
+			raise IncompleteStream
+		self.reason = choices[0].get("finish_reason")
+		if self.reason not in (None, "stop", "tool_calls"):
+			raise IncompleteStream
+
+	def verify(self, *, tools=False) -> None:
+		# Some compatible proxies end on a final choice, others only send [DONE].
+		if self.reason is None:
+			if not self.done:
+				raise IncompleteStream
+		elif self.reason != ("tool_calls" if tools else "stop"):
+			raise IncompleteStream
 
 
 @dataclass
@@ -423,13 +455,16 @@ class LiteLLMClient:
 				json=payload,
 				) as response:
 					response.raise_for_status()
+					termination = StreamTermination()
 					for line in response.iter_lines():
 						if not line or line.startswith(":") or not line.startswith("data:"):
 							continue
 						data = line[5:].strip()
 						if data == "[DONE]":
+							termination.done = True
 							break
 						chunk = json.loads(data)
+						termination.observe(chunk)
 						model = str(chunk.get("model") or model)
 						if chunk.get("usage"):
 							usage = self._usage(chunk["usage"])
@@ -438,6 +473,7 @@ class LiteLLMClient:
 						if delta:
 							content_parts.append(delta)
 							yield {"type": "message_delta", "delta": delta}
+					termination.verify()
 		except Exception as error:
 			self.langfuse.record_generation(
 				request=request,
@@ -858,10 +894,32 @@ class LiteLLMClient:
 			return status in {408, 425, 429} or status >= 500
 		return False
 
-	async def _provider_retry_wait(self, attempt: int) -> None:
+	async def _wait_for_retry(self, error: Exception, attempt: int, budget: AgentRetryBudget | None) -> bool:
+		if attempt >= self.settings.provider_max_attempts or not self._is_transient_provider_error(error):
+			return False
 		delay = self.settings.provider_retry_backoff_seconds * (2 ** max(0, attempt - 1))
+		if isinstance(error, httpx.HTTPStatusError):
+			hint = error.response.headers.get("Retry-After", "").strip()
+			if hint:
+				try:
+					if hint.isascii() and hint.isdigit():
+						minimum = float(hint)
+					else:
+						date = parsedate_to_datetime(hint)
+						if date.tzinfo is None:
+							return False
+						minimum = date.timestamp() - time.time()
+				except (TypeError, ValueError, OverflowError, OSError):
+					return False
+				# Avoid tying up a worker on long upstream cooldowns.
+				if minimum > 5:
+					return False
+				delay = max(delay, minimum)
+		if budget is not None and not budget.take(error, delay):
+			return False
 		if delay > 0:
 			await asyncio.sleep(delay)
+		return True
 
 	async def _apost_chat(self, payload: dict, trace_id: str, *, retry_budget: AgentRetryBudget | None = None) -> dict:
 		if not self.async_client:
@@ -881,13 +939,8 @@ class LiteLLMClient:
 				response.raise_for_status()
 				return response.json()
 			except Exception as error:
-				if (
-					attempt >= self.settings.provider_max_attempts
-					or not self._is_transient_provider_error(error)
-					or (retry_budget is not None and not retry_budget.take(error, self.settings.provider_retry_backoff_seconds))
-				):
+				if not await self._wait_for_retry(error, attempt, retry_budget):
 					raise
-				await self._provider_retry_wait(attempt)
 		raise RuntimeError("Provider retry loop ended without a response")
 
 	async def achat(self, request: ChatRequest) -> ChatResponse:
@@ -947,13 +1000,16 @@ class LiteLLMClient:
 				json=payload,
 			) as response:
 				response.raise_for_status()
+				termination = StreamTermination()
 				async for line in response.aiter_lines():
 					if not line or line.startswith(":") or not line.startswith("data:"):
 						continue
 					data = line[5:].strip()
 					if data == "[DONE]":
+						termination.done = True
 						break
 					chunk = json.loads(data)
+					termination.observe(chunk)
 					model = str(chunk.get("model") or model)
 					if chunk.get("usage"):
 						usage = self._usage(chunk["usage"])
@@ -962,6 +1018,7 @@ class LiteLLMClient:
 					if delta:
 						content_parts.append(delta)
 						yield {"type": "message_delta", "delta": delta}
+				termination.verify()
 		except Exception as error:
 			await self._arecord_generation(
 				request=request, trace_id=trace_id, generation_id=generation_id,

@@ -131,6 +131,8 @@ class TestMain(TestCase):
 		)
 		self.assertEqual(payload["supported_protocol_range"], ["ai-runtime-contract-v1"])
 		self.assertIn("runtime-response-metadata-v1", payload["capabilities"])
+		for capability in ("agent-deadline-v1", "agent-shared-retry-v1", "verified-stream-end-v1"):
+			self.assertIn(capability, payload["capabilities"])
 
 	def test_readiness_blocks_when_litellm_is_not_configured(self):
 		app.dependency_overrides[get_settings] = lambda: replace(_settings(), litellm_api_key="")
@@ -338,6 +340,34 @@ class TestMain(TestCase):
 		self.assertIn('"delta":"已切换"', body)
 		self.assertIn('"fallback_reason":"provider_error_fallback"', body)
 		guard.acquire_fallback_after_failure.assert_called_once()
+
+	def test_read_interruption_does_not_start_a_second_generation(self):
+		class InterruptedClient:
+			async def astream(self, _request):
+				yield {"type": "started"}
+				raise httpx.ReadError("private upstream error")
+
+		guard = Mock()
+		guard.select_and_acquire.return_value = SimpleNamespace(model_alias="erp-fast-chat", fallback_reason=None)
+		clients = SimpleNamespace(chat_semaphore=asyncio.Semaphore(1))
+		request = ChatRequest(messages=[ChatMessage(role="user", content="你好")], user="test@example.com")
+
+		async def consume():
+			with (
+				patch("myapp_ai.main._policy_resolver.resolve", return_value=_policy()),
+				patch("myapp_ai.main._runtime_guard", return_value=guard),
+				patch("myapp_ai.main._client_for_policy", return_value=InterruptedClient()),
+			):
+				response = await stream_chat(request, _settings(), clients)
+				return "".join([chunk async for chunk in response.body_iterator])
+
+		body = asyncio.run(consume())
+		self.assertIn("AI_STREAM_INCOMPLETE", body)
+		self.assertNotIn("private", body)
+		self.assertNotIn("completed", body)
+		guard.acquire_fallback_after_failure.assert_not_called()
+		guard.release.assert_called_once()
+		self.assertFalse(clients.chat_semaphore.locked())
 
 	def test_stream_fixed_model_does_not_silently_fallback(self):
 		class FailingClient:

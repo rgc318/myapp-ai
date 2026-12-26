@@ -448,6 +448,25 @@ class TestLiteLLMClient(TestCase):
 		self.assertEqual(langfuse.generations[0]["request"].scenario, "sales_order_draft")
 		self.assertEqual(langfuse.generations[0]["request"].prompt_version, "sales-order-draft-v5")
 
+	def test_stream_needs_a_valid_terminal_marker(self):
+		from myapp_ai.litellm_client import IncompleteStream, StreamTermination
+
+		for reason, done, tools, valid in (
+			(None, True, False, True), ("stop", False, False, True), ("tool_calls", False, True, True),
+			(None, False, False, False), ("length", True, False, False), ("stop", True, True, False),
+			("content_filter", True, False, False),
+		):
+			with self.subTest(reason=reason, done=done):
+				stream = StreamTermination(done=done)
+				try:
+					stream.observe({"choices": [{"finish_reason": reason}]})
+					stream.observe({"choices": [], "usage": {}})
+					stream.verify(tools=tools)
+				except IncompleteStream:
+					self.assertFalse(valid)
+				else:
+					self.assertTrue(valid)
+
 	def test_stream_emits_incremental_content_and_completed_metadata(self):
 		captured = {}
 

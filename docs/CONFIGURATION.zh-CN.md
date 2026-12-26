@@ -87,3 +87,9 @@ Frappe 不可用但存在历史已验证快照时继续使用 last-known-good，
 - Backend/Worker 不获得 LiteLLM 或 Langfuse Secret。
 - Orchestrator 不获得 Langfuse 数据库、ClickHouse、Redis 或对象存储根密钥。
 - 日志、报告和 CI Artifact 不得输出 Secret 值；只允许不可逆短指纹。
+
+## 2026-12-26 · 连接重试与流结束
+
+- Agent 的模型决策和工具结果回填共享一次传输重试。只有可重试 HTTP 状态、建连失败或建连超时能使用此预算。等待后剩余时间不足一秒时停止重试。连接成功后的中断不重新生成。外部代理仍可能有自己的重试配置。
+- 异步模型 POST 和 Agent 流建连收到 Retry-After 时取退避与服务端等待要求中的较大值。兼容秒数及带时区的 HTTP 日期。无效或超过 5 秒时放弃本轮重试，避免过早再次调用。
+- 模型 SSE 允许 [DONE] 或明确匹配的 stop / tool_calls 结束原因。遇到显式错误、长度截断、结束原因与内容类型不符或缺少所有结束信号时，不将部分内容视为成功。普通流已开始读取后发生中断不自动切换模型。

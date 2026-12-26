@@ -9,6 +9,9 @@ AI_RUNTIME_CAPABILITIES = (
 	"release-manifest-v1",
 	"runtime-response-metadata-v1",
 	"structured-contract-errors-v1",
+	"agent-deadline-v1",
+	"agent-shared-retry-v1",
+	"verified-stream-end-v1",
 )
 
 AI_RUNTIME_SCHEMA_FAMILIES = {

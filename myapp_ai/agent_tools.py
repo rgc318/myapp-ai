@@ -48,12 +48,12 @@ TOOL_REGISTRY = {
 		},
 	},
 	"query_business_documents": {
-		"version": "v2",
+		"version": "v3",
 		"approval": {"required": False, "risk_level": "L1_READ_ONLY"},
 		"type": "function",
 		"function": {
 			"name": "query_business_documents",
-			"description": "查询销售订单、销售发票、采购订单或采购发票的真实业务状态与金额。当前消息明确给出单据号，或以“这个订单/刚才那个订单”等方式明确指代系统提示中唯一 resolved 的 business_document 时，必须直接把该 entity_id 填入 document_name，不得再次向用户索要单据号；其他列表查询必须传 null。",
+			"description": "查询销售订单、销售发票、采购订单或采购发票的真实业务状态与金额。查某期开票仍有欠款的客户时使用 sales_invoice 和 paying，日期为过账日，含部分付款。只按返回证据的范围回答，勿将本页合计当作全部或推断逾期。当前消息明确给出单据号，或以“这个订单/刚才那个订单”等方式明确指代系统提示中唯一 resolved 的 business_document 时，必须直接把该 entity_id 填入 document_name，不得再次向用户索要单据号；其他列表查询必须传 null。",
 			"strict": True,
 			"parameters": {
 				"type": "object",

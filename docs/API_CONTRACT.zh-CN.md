@@ -1,5 +1,11 @@
 # 内部 API 契约
 
+## Agent 能力与应收证据（2026-12-26）
+
+运行清单增加 agent-deadline-v1、agent-shared-retry-v1 和 verified-stream-end-v1。分别覆盖 Agent 流截止时间、一次运行共享传输重试预算与上游流结束校验。健康状态独立于工具策略、特定模型自动选择能力和已发布评测。部署时还应核对 release_id、runtime_revision 和 tool_manifest_sha256。
+
+query_business_documents 的定义版本更新为 v3，参数保持兼容。按开票日未结客户使用 sales_invoice 和 paying。customer_balances 仅为明细页。ERP 可返回 receivable_summary，只有 coverage=full 才能引用选定范围的各币种合计。金额字符串 balance 在应收结构中作为金额证据，带货币的合计与发票张数、客户数分开校验。
+
 ## 只读对话与重试范围（2026-12-24）
 
 Frappe 的新只读入口复用现有 Agent 请求和工具协议。AgentEngine 提示模型承接上轮澄清，按连续历史裁剪，优先保留最近的原问题与回答。首步仅有一个已授权调用且其参数 JSON 无法解码、尚未产生工具结果、步数上限至少为 3 时，可占用下一步修正一次。无效参数不回传，未知字段、越权工具和多调用批次不走修正。
@@ -250,3 +256,7 @@ v5 订单命令的 `target.order_number/context_ref` 只定位原订单，`heade
 ## 2026-12-25 · Agent 时限
 
 内部流式 AgentRequest 可带 deadline_ms，值是 Unix 毫秒正整数，最多 13 位。仅由可信网关设置，不加入提示、事件或序列化后的请求。时钟须同步。策略解析前后检查过期，进入执行器时用剩余秒数和本机 Agent 上限的较小值设置单调时钟截止点。检查点读取、模型请求、工具和重试等待共享时限。重试还要满足原有错误类型、共享次数和剩余时间条件。流开始前超时返回 HTTP 504，流内用 AI_AGENT_DEADLINE_EXCEEDED 错误事件。旧请求未带此字段时沿用服务端时限。外部代理和同步策略查询仍可能独立超时。
+
+## 2026-12-26 · 不完整响应
+
+AI_STREAM_INCOMPLETE 表示未收到可确认的完整模型响应。客户端应核对原会话，不能把已有片段当作已完成的回答或自动重发。Agent 的总时限与超时仍使用 AI_AGENT_DEADLINE_EXCEEDED。工具请求及审核需以已保存的业务状态为准。

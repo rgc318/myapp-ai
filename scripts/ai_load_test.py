@@ -22,6 +22,8 @@ class Sample:
 	ok: bool
 	error_code: str | None = None
 	first_token_ms: float | None = None
+	stream_started_ms: float | None = None
+	stream_completed_ms: float | None = None
 
 
 def _percentile(values: list[float], percentile: float) -> float | None:
@@ -52,7 +54,7 @@ def _summary(samples: list[Sample], elapsed_seconds: float, *, concurrency: int 
 	latencies = [sample.latency_ms for sample in samples]
 	successful_latencies = [sample.latency_ms for sample in samples if sample.ok]
 	rejected_latencies = [sample.latency_ms for sample in samples if not sample.ok]
-	first_tokens = [sample.first_token_ms for sample in samples if sample.first_token_ms is not None]
+	first_tokens = [sample.first_token_ms for sample in samples if sample.ok and sample.first_token_ms is not None]
 	statuses: dict[str, int] = {}
 	errors: dict[str, int] = {}
 	for sample in samples:
@@ -82,6 +84,9 @@ def _summary(samples: list[Sample], elapsed_seconds: float, *, concurrency: int 
 		"latency_ms": latency_summary(latencies),
 		"successful_latency_ms": latency_summary(successful_latencies),
 		"rejected_latency_ms": latency_summary(rejected_latencies),
+		"stream_started_ms": latency_summary([s.stream_started_ms for s in samples if s.ok and s.stream_started_ms is not None]),
+		"stream_completed_ms": latency_summary([s.stream_completed_ms for s in samples if s.ok and s.stream_completed_ms is not None]),
+		"first_token_samples": len(first_tokens),
 		"first_token_ms": {
 			"p50": _percentile(first_tokens, 0.50),
 			"p95": _percentile(first_tokens, 0.95),
@@ -143,7 +148,7 @@ async def _stream_chat(client: httpx.AsyncClient) -> Sample:
 	first_token_ms = None
 	status_code = 0
 	error_code = None
-	completed = False
+	stream_started_ms = stream_completed_ms = None
 	try:
 		async with client.stream("POST", "/internal/v1/chat/stream", json=_chat_payload()) as response:
 			status_code = response.status_code
@@ -155,18 +160,41 @@ async def _stream_chat(client: httpx.AsyncClient) -> Sample:
 					if not line.startswith("data:"):
 						continue
 					event = json.loads(line[5:].strip())
-					if event.get("type") == "message_delta" and first_token_ms is None:
-						first_token_ms = (time.perf_counter() - started) * 1000
-					if event.get("type") == "completed":
-						completed = True
-					elif event.get("type") == "error":
+					if not isinstance(event, dict):
+						error_code = "SSE_INVALID_EVENT"
+						break
+					kind = event.get("type")
+					elapsed = (time.perf_counter() - started) * 1000
+					if kind == "error":
 						error_code = str(event.get("code") or "SSE_ERROR")
+						break
+					if stream_completed_ms is not None:
+						error_code = "SSE_AFTER_COMPLETION"
+						break
+					if kind == "started":
+						if stream_started_ms is not None or first_token_ms is not None:
+							error_code = "SSE_INVALID_SEQUENCE"
+							break
+						stream_started_ms = elapsed
+					elif kind == "message_delta" and first_token_ms is None:
+						delta = event.get("delta")
+						if isinstance(delta, str) and delta.strip():
+							first_token_ms = elapsed
+					elif kind == "completed":
+						stream_completed_ms = elapsed
 	except (httpx.HTTPError, json.JSONDecodeError) as error:
 		error_code = type(error).__name__
+	if not error_code:
+		if status_code != 200:
+			error_code = f"HTTP_{status_code}"
+		elif stream_completed_ms is None:
+			error_code = "SSE_INCOMPLETE"
+		elif first_token_ms is None:
+			error_code = "SSE_EMPTY"
 	return Sample(
 		status_code=status_code, latency_ms=(time.perf_counter() - started) * 1000,
-		ok=status_code == 200 and completed, error_code=error_code,
-		first_token_ms=first_token_ms,
+		ok=error_code is None, error_code=error_code, first_token_ms=first_token_ms,
+		stream_started_ms=stream_started_ms, stream_completed_ms=stream_completed_ms,
 	)
 
 
@@ -284,6 +312,9 @@ async def run(args) -> dict:
 def main() -> int:
 	parser = argparse.ArgumentParser(description="Run redacted MyApp AI concurrency baselines.")
 	parser.add_argument("--base-url", required=True)
+	parser.add_argument("--revision", default="unknown")
+	parser.add_argument("--image-digest", default="unknown")
+	parser.add_argument("--model-alias", default="unknown")
 	parser.add_argument("--output", type=Path, required=True)
 	parser.add_argument("--mode", choices=("smoke", "full"), default="smoke")
 	parser.add_argument("--provider-kind", choices=("synthetic", "live"), default="synthetic")
@@ -305,6 +336,7 @@ def main() -> int:
 	if args.rounds < 1:
 		parser.error("--rounds must be at least 1")
 	report = asyncio.run(run(args))
+	report.update(revision=args.revision, image_digest=args.image_digest, model_alias=args.model_alias)
 	args.output.parent.mkdir(parents=True, exist_ok=True)
 	args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 	print(json.dumps({

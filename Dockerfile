@@ -37,6 +37,7 @@ USER 10001:10001
 FROM base AS test
 
 COPY tests ./tests
+COPY scripts/ai_load_test.py ./scripts/ai_load_test.py
 
 CMD ["python", "tests/run_unittest.py"]
 

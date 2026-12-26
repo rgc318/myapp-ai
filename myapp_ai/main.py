@@ -17,7 +17,7 @@ from .config import Settings, get_settings
 from .governance import check_model_availability, discover_models, validate_policy, validate_vector_release
 from .http_clients import RuntimeHttpClients, app_lifespan, get_runtime_http_clients
 from .langfuse_client import LangfuseClient
-from .litellm_client import LiteLLMClient
+from .litellm_client import IncompleteStream, LiteLLMClient
 from .policy import ResolvedPolicy, RuntimePolicyResolver
 from .prompts import PromptVersionMismatchError, prompt_versions, with_effective_prompt
 from .runtime_contract import (
@@ -1379,7 +1379,8 @@ async def stream_chat(
 						success=False,
 						provider_failure=True,
 					)
-					if not has_visible_output and auto_model_requested:
+					interrupted = isinstance(error, (IncompleteStream, httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError, json.JSONDecodeError))
+					if not has_visible_output and auto_model_requested and not interrupted:
 						try:
 							active_lease = await _thread_call(
 								guard.acquire_fallback_after_failure,
@@ -1391,7 +1392,12 @@ async def stream_chat(
 						except (RuntimeLimitExceeded, RuntimeControlUnavailable):
 							pass
 					released = True
-					if isinstance(error, httpx.HTTPStatusError):
+					if interrupted:
+						event = {
+							"type": "error", "code": "AI_STREAM_INCOMPLETE",
+							"message": "模型响应中断，请核对原会话。", "model_alias": active_lease.model_alias,
+						}
+					elif isinstance(error, httpx.HTTPStatusError):
 						event = {
 							"type": "error",
 							**_provider_error_detail(ModelProviderRejected(

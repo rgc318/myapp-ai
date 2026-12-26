@@ -174,6 +174,14 @@ def _number_kind(path: str) -> str:
 
 
 def _claim_number_kind(context: str, position: int) -> str:
+	# Units disambiguate 合计 before the clause split can cut a thousands separator.
+	number = _NUMBER_CLAIM.match(context, position)
+	if number:
+		suffix = context[number.end():].lstrip()
+		if re.match(r"(?:元|人民币|CNY\b|USD\b|EUR\b|HKD\b)", suffix, re.IGNORECASE):
+			return "amount"
+		if re.match(r"(?:张(?:销售|采购)?发票|位客户|家客户)", suffix):
+			return "count"
 	clause_start = max(
 		(context.rfind(separator, 0, position) + 1 for separator in "，,。；;\n"),
 		default=0,
@@ -284,6 +292,11 @@ def _collect_grounding_value(
 		return
 	text = str(value).strip()
 	if not text:
+		return
+	if path.endswith(".balance") and (".receivable_summary." in path or ".customer_balances[" in path):
+		# Never mask a monetary string as a free-form identifier.
+		if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text):
+			numbers.setdefault("amount", set()).add(float(text))
 		return
 	strings.add(text)
 	identifiers.update(_IDENTIFIER_CLAIM.findall(text.upper()))

@@ -7,6 +7,8 @@ import time
 import uuid
 from contextlib import suppress
 
+import httpx
+
 from .agent_guardrails import (
 	AgentRuntimeError,
 	check_agent_grounding,
@@ -17,7 +19,7 @@ from .agent_guardrails import (
 from .agent_tool_client import AgentToolClient
 from .agent_tools import tool_approval_policy, tool_definitions, validate_tool_arguments
 from .langfuse_client import utc_now
-from .litellm_client import AgentRetryBudget, LiteLLMClient
+from .litellm_client import AgentRetryBudget, IncompleteStream, LiteLLMClient, StreamTermination
 from .schemas import AgentCheckpoint, AgentRequest, AgentResponse, AgentStep, ChatMessage, TokenUsage
 
 _OUTPUT_STREAM_GUARDRAIL_HOLDBACK_CHARS = 256
@@ -474,21 +476,19 @@ class AgentEngine:
 				except Exception as error:
 					with suppress(Exception):
 						await stream_context.__aexit__(None, None, None)
-					if (
-						attempt >= self.settings.provider_max_attempts
-						or not self.model_client._is_transient_provider_error(error)
-						or not retry_budget.take(error, self.settings.provider_retry_backoff_seconds)
-					):
+					if not await self.model_client._wait_for_retry(error, attempt, retry_budget):
 						raise
-					await self.model_client._provider_retry_wait(attempt)
 			try:
+				termination = StreamTermination()
 				async for line in response.aiter_lines():
 					if not line or line.startswith(":") or not line.startswith("data:"):
 						continue
 					data = line[5:].strip()
 					if data == "[DONE]":
+						termination.done = True
 						break
 					chunk = json.loads(data)
+					termination.observe(chunk)
 					model = str(chunk.get("model") or model)
 					if chunk.get("usage"):
 						usage = self.model_client._usage(chunk["usage"])
@@ -533,6 +533,7 @@ class AgentEngine:
 								if first_token_ms is None:
 									first_token_ms = int((time.perf_counter() - started) * 1000)
 								yield {"type": "output_delta", "delta": safe_delta}
+				termination.verify(tools=bool(tool_call_parts))
 				if content_parts:
 					check_agent_output("".join(content_parts))
 				if emit_output and pending_output and not tool_call_parts:
@@ -559,6 +560,10 @@ class AgentEngine:
 				model_alias=self.settings.model, output="".join(content_parts), usage=usage,
 				error=type(error).__name__,
 			)
+			if isinstance(error, (IncompleteStream, httpx.ReadError, httpx.RemoteProtocolError, json.JSONDecodeError)):
+				raise AgentRuntimeError(
+					"AI_STREAM_INCOMPLETE", "模型响应中断，未保存不完整的回答。请核对原会话。",
+				) from error
 			raise
 		content = "".join(content_parts).strip()
 		tool_calls = [tool_call_parts[index] for index in sorted(tool_call_parts)]
