@@ -10,7 +10,7 @@ from .config import Settings, get_settings
 from .governance import valid_tool_probe
 
 
-def _echoed(response: httpx.Response, nonce: str) -> bool:
+def _echoed(response: httpx.Response, nonce: str, *, on_first_content=None) -> bool:
 	text = ""
 	stopped = False
 	for line in response.iter_lines():
@@ -30,6 +30,8 @@ def _echoed(response: httpx.Response, nonce: str) -> bool:
 		delta = choice["delta"]
 		if delta.get("tool_calls") or choice.get("finish_reason") not in (None, "stop"):
 			return False
+		if not text and delta.get("content") and on_first_content:
+			on_first_content()
 		text += delta.get("content") or ""
 		if len(text) > 256:
 			return False

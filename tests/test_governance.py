@@ -52,20 +52,72 @@ def _gate_report(
 			"requested_model_aliases": model_aliases,
 		},
 		"dataset": {
-			"name": "core.v1.jsonl", "version": "v1", "sha256": "dataset-sha", "case_count": 32,
+			"name": "core.v1.jsonl", "version": "v1", "sha256": "d" * 64, "case_count": 1,
 		},
 		"summary": {
 			"passed": True, "gate_scope": "full", "release_gate_eligible": True,
+			"case_count": 1, "attempt_count": len(model_aliases), "passed_attempt_count": len(model_aliases),
 			"threshold_failures": [],
 		},
-		"cases": [{"attempts": [
-			{"configured_model_alias": alias, "model_alias": alias}
+		"content_included": False,
+		"cases": [{"id": "sample", "attempts": [
+			{"configured_model_alias": alias, "model_alias": alias, "attempt": 1, "passed": True,
+			 "execution_source": "live_provider" if mode == "live" else "provider_replay"}
 			for alias in model_aliases
 		]}],
 	}
 
 
 class TestGovernance(TestCase):
+	@patch("myapp_ai.governance.discover_models", side_effect=AssertionError("No discovery"))
+	def test_local_report_inspection_fails_closed_without_discovery(self, discovery):
+		from myapp_ai.report_preflight import inspect_reports
+
+		for size in (39, 40, 41, 48, 63, 64, 65):
+			result = inspect_reports(_settings(runtime_revision="b" * size), ["model"])
+			self.assertEqual("runtime_not_release_grade" in result["issues"], size not in (40, 64))
+		aliases = ["private-model", "private-fallback"]
+		result = inspect_reports(_settings(), aliases)
+		self.assertEqual(result["issues"], [
+			"runtime_not_release_grade", "offline_path_unconfigured", "live_path_unconfigured",
+		])
+		with TemporaryDirectory() as directory:
+			offline = Path(directory) / "offline.json"
+			live = Path(directory) / "live.json"
+			settings = _settings(
+				runtime_revision=RUNTIME_REVISION, governance_offline_gate_report_path=str(offline),
+				governance_live_gate_report_path=str(live),
+			)
+			offline.write_text(json.dumps(_gate_report(mode="offline", model_aliases=["fixture"])))
+			report = _gate_report(mode="live", model_aliases=aliases)
+			live.write_text(json.dumps(report))
+			self.assertTrue(inspect_reports(settings, aliases)["reports_match"])
+			self.assertIn("live_model_order_mismatch", inspect_reports(settings, aliases[::-1])["issues"])
+			for field, value in (
+				("model_alias", "private-alternate"), ("attempt", 2), ("execution_source", "provider_replay"),
+				("output", "private"), ("passed", "true"), ("configured_model_alias", aliases[1]),
+			):
+				with self.subTest(field=field):
+					broken = _gate_report(mode="live", model_aliases=aliases)
+					broken["cases"][0]["attempts"][0][field] = value
+					live.write_text(json.dumps(broken))
+					self.assertEqual(inspect_reports(settings, aliases)["issues"], ["live_missing_or_invalid"])
+			report["cases"][0]["attempts"].pop()
+			live.write_text(json.dumps(report))
+			self.assertEqual(inspect_reports(settings, aliases)["issues"], ["live_missing_or_invalid"])
+			report = _gate_report(mode="live", model_aliases=aliases)
+			report["dataset"]["sha256"] = "private"
+			report["provenance"]["runtime_revision"] = "other"
+			live.write_text(json.dumps(report))
+			result = inspect_reports(settings, aliases)
+			self.assertEqual(result["issues"], [
+				"live_provenance_mismatch", "dataset_mismatch",
+			])
+			self.assertNotIn("private", str(result))
+			live.write_text("[]")
+			self.assertEqual(inspect_reports(settings, aliases)["issues"], ["live_missing_or_invalid"])
+		discovery.assert_not_called()
+
 	def test_tool_capability_requires_one_valid_call_with_exact_arguments(self):
 		function = {"name": "capability_probe", "arguments": '{"value":"ok"}'}
 		call = {"type": "function", "id": "test", "function": function}
@@ -435,3 +487,70 @@ class TestSyntheticProbe(TestCase):
 				self.assertEqual(report["passed"], mode == "ok")
 				self.assertEqual(len(requests), 1 if mode in ("bad_id", "timeout") else 2)
 				self.assertNotIn("secret", str(report))
+
+	def test_automatic_receivables_require_correct_scope_evidence_and_no_greeting_call(self):
+		from myapp_ai.receivable_probe import probe_receivables
+
+		for mode, expected in [
+			("ok", 3), ("wrong_entity", 1), ("wrong_date", 1), ("extra", 1), ("duplicate", 1),
+			("bad_id", 1), ("timeout", 1), ("wrong_amount", 2), ("missing_done", 2), ("greedy", 3),
+			("extended", 5), ("wrong_color", 4), ("unexpected_vision_tool", 4), ("wrong_scope", 5), ("extra_document", 5),
+		]:
+			with self.subTest(mode=mode):
+				requests = []
+
+				def handler(request):
+					body = json.loads(request.content)
+					requests.append(body)
+					self.assertEqual(body["tool_choice"], "auto")
+					self.assertEqual(len(body["tools"]), 3)
+					if mode == "timeout":
+						raise httpx.ReadTimeout("secret")
+					if body["stream"]:
+						tool = body["messages"][-1]
+						self.assertEqual(tool["tool_call_id"], "fixture-1")
+						row = json.loads(tool["content"])["data"]["document_groups"][0]["receivable_summary"]["customers"][0]
+						amount = row["balance"] if mode != "wrong_amount" else "0.00"
+						content = f'{row["party"]}|{amount}|CNY'
+						event = {"choices": [{"delta": {"content": content}, "finish_reason": "stop"}]}
+						text = f"data: {json.dumps(event)}\n\n"
+						return httpx.Response(200, text=text if mode == "missing_done" else text + "data: [DONE]\n\n")
+					if len(requests) == 3 and mode != "greedy":
+						self.assertEqual(len(body["messages"]), 2)
+						return httpx.Response(200, json={"choices": [{"finish_reason": "stop",
+							"message": {"role": "assistant", "content": "你好"}}]})
+					if len(requests) == 4 and mode != "unexpected_vision_tool":
+						image_url = body["messages"][0]["content"][1]["image_url"]["url"]
+						color = next(name for name, url in VISION_PROBES if image_url == url)
+						return httpx.Response(200, json={"choices": [{"finish_reason": "stop",
+							"message": {"role": "assistant", "content": "secret" if mode == "wrong_color" else color}}]})
+					args = {"entities": ["sales_order" if mode == "wrong_entity" else "sales_invoice"],
+						"date_from": "2026-03-01", "date_to": "2026-03-31" if mode == "wrong_date" else "2026-03-17",
+						"status": "paying", "sort": "latest", "min_amount": None, "limit": 20, "document_name": None}
+					if len(requests) == 5:
+						args.update(entities=["sales_order", "sales_invoice"], status="all", limit=3)
+						if mode == "wrong_scope":
+							args["min_amount"] = 10
+						if mode == "extra_document":
+							args["entities"].append("purchase_invoice")
+					if mode == "extra":
+						args["company"] = "secret"
+					raw = json.dumps(args)
+					if mode == "duplicate":
+						raw = '{"limit":3,' + raw[1:]
+					call = {"id": "" if mode == "bad_id" else "fixture-1", "type": "function",
+						"function": {"name": "query_business_documents", "arguments": raw}}
+					return httpx.Response(200, json={"choices": [{"finish_reason": "tool_calls",
+						"message": {"role": "assistant", "tool_calls": [call]}}]})
+
+				result = probe_receivables(_settings(), "synthetic", httpx.MockTransport(handler), extended=expected > 3)
+				self.assertEqual(result["passed"], mode in ("ok", "extended"))
+				if result["passed"]:
+					self.assertLessEqual(result["first_content_ms"], result["stream_ms"])
+					self.assertLessEqual(result["answer_ms"], result["elapsed_ms"])
+					self.assertEqual("vision_ms" in result, mode == "extended")
+					self.assertEqual("cross_documents_ms" in result, mode == "extended")
+				self.assertEqual(len(requests), expected)
+				self.assertEqual(result["requests"], expected)
+				self.assertNotIn("secret", str(result))
+				self.assertNotIn("模拟客户", str(result))

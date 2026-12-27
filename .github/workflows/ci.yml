@@ -36,6 +36,9 @@ jobs:
       - name: Run Ruff
         run: uv run ruff check .
 
+      - name: Test build verifier
+        run: python3 -m unittest scripts.test_verify_build
+
       - name: Run repository hooks
         run: uv run pre-commit run --all-files
 
@@ -54,24 +57,31 @@ jobs:
         with:
           context: .
           target: test
+          build-args: |
+            MYAPP_AI_RUNTIME_REVISION=${{ github.sha }}
           load: true
           tags: myapp-ai:test-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Run unit tests
-        run: docker run --rm myapp-ai:test-${{ github.sha }}
+        run: docker run --rm --network none myapp-ai:test-${{ github.sha }}
 
       - name: Build runtime image
         uses: docker/build-push-action@v6
         with:
           context: .
           target: runtime
-          push: false
+          load: true
           tags: myapp-ai:runtime-${{ github.sha }}
           build-args: |
             MYAPP_AI_RUNTIME_REVISION=${{ github.sha }}
           cache-from: type=gha
+
+      - name: Verify checkout, images and evaluation isolation
+        run: >-
+          python3 scripts/verify_build.py --revision "${{ github.sha }}"
+          --test "myapp-ai:test-${{ github.sha }}" --runtime "myapp-ai:runtime-${{ github.sha }}"
 
   integration:
     name: Standalone Compose integration

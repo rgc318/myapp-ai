@@ -40,6 +40,39 @@ class TestEvalRunner(TestCase):
 		)
 		self.assertEqual(_stable_error_code(httpx.ReadTimeout("slow", request=request)), "PROVIDER_TIMEOUT")
 
+	def test_candidate_checks_exact_core_cases_and_repeats_without_live_calls(self):
+		from myapp_ai.evals.candidate import main as inspect_candidate
+
+		settings = replace(_settings(), runtime_revision="a" * 40)
+		report = run_evaluation(
+			settings=settings, mode="offline", dataset=load_dataset(),
+			thresholds=load_thresholds("thresholds"), repeat=2,
+		)
+		with tempfile.TemporaryDirectory() as directory:
+			path = Path(directory) / "offline.json"
+
+			def issues():
+				path.write_text(json.dumps(report))
+				with (
+					patch.dict(os.environ, {"MYAPP_AI_RUNTIME_REVISION": settings.runtime_revision}),
+					patch("sys.argv", ["candidate", "--offline", str(path), "--model", "private"]),
+					patch("builtins.print") as output,
+				):
+					self.assertEqual(inspect_candidate(), 2)
+					data = output.call_args.args[0]
+					self.assertNotIn("private", data)
+					return json.loads(data)["issues"]
+
+			self.assertEqual(issues(), ["live_path_unconfigured"])
+			first = report["cases"][0]
+			first["id"] = "unrelated"
+			self.assertIn("offline_dataset_coverage_mismatch", issues())
+			first["id"] = report["cases"][1]["id"]
+			self.assertIn("offline_missing_or_invalid", issues())
+			first["id"] = "unrelated"
+			first["attempts"][1]["attempt"] = 1
+			self.assertIn("offline_missing_or_invalid", issues())
+
 	def test_offline_core_dataset_passes_without_network_or_raw_content(self):
 		report = run_evaluation(
 			settings=_settings(), mode="offline", dataset=load_dataset("core"),

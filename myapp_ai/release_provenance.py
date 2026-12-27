@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 
 from .agent_tools import TOOL_REGISTRY
 from .prompts import PROMPT_REGISTRY
@@ -16,6 +17,10 @@ from .schemas import (
 	PurchaseOrderDraftResponse,
 	SalesOrderDraftResponse,
 )
+
+
+def is_release_revision(value: str) -> bool:
+	return bool(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value or ""))
 
 
 def _canonical_sha256(value) -> str:

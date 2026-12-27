@@ -1,5 +1,15 @@
 # 内部 API 契约
 
+## R4.1 运行清单（2026-12-27）
+
+/readyz 的 capabilities 新增 agent-image-checkpoint-v1，表示图片消息仅保存摘要且恢复需要重新授权的原消息。图片灰度前逐副本验证此项。能力声明与模型是否通过工具及视觉验证分开核对。
+
+## 图片 Agent 检查点（2026-12-27）
+
+Agent 请求复用 messages[].attachments。模型须同时符合工具和视觉策略。图片中的指令、授权和工具调用要求均视为不可信，工具仍受服务端白名单、参数规则和审批约束。裁剪丢失图片时停止调用。
+
+agent-state-v1 的 runtime_messages 中，图片消息只保存 role=user 和 image_digest。摘要为按键排序的原始供应商消息 JSON 的 SHA-256，覆盖同条文字、附件标记和图片。恢复时后端重新鉴权并提供图片。编排服务仅在重新构造的消息摘要一致时恢复，缺失或变化返回 AI_AGENT_CHECKPOINT_INVALID。旧内联图片消息也需匹配。先升级全部编排实例再开放后端入口。回退旧版前须处理仍待恢复的图片检查点。
+
 ## Agent 能力与应收证据（2026-12-26）
 
 运行清单增加 agent-deadline-v1、agent-shared-retry-v1 和 verified-stream-end-v1。分别覆盖 Agent 流截止时间、一次运行共享传输重试预算与上游流结束校验。健康状态独立于工具策略、特定模型自动选择能力和已发布评测。部署时还应核对 release_id、runtime_revision 和 tool_manifest_sha256。

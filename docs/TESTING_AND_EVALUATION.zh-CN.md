@@ -87,3 +87,59 @@ staging ERP E2E 用于验证真实策略握手、真实 Frappe 工具信封、�
 ## 单模型工具回填诊断
 
 在已配置代理的环境中运行 `python -m myapp_ai.tool_probe --model <alias>` 会使用模型额度。首轮强制调用 capability_probe 并验证唯一调用、ID、名称、严格 JSON 参数和结束原因。第二轮按 ID 回传随机合成值，核对流式正文、stop 与 [DONE]。最多发出两次客户端请求，不自动重试。仅输出别名、阶段、耗时、请求数和结果，不读取 ERP、写入策略或替代发布评测。失败时退出码为 1。tests/test_governance.py 的 TestSyntheticProbe 通过 MockTransport 离线覆盖正常、超时、错误 ID、回填错误和流缺尾。
+
+## 自主选择未结发票工具的合成诊断
+
+已配置且获准消耗额度的环境可执行 `python -m myapp_ai.receivable_probe --model <alias>`。仅向配置的代理发送合成请求，不连接 ERP，不改模型目录、工具开关或治理报告。客户端无重试，任一步失败即停止，默认最多三次。代理自身重试须单独核对。
+
+1. select 使用正式三种只读工具定义和 tool_choice=auto。固定合成日期 2026-03-17，要求自主选择销售发票、paying 和本月至当天，禁止额外金额、单号或越权参数。
+2. evidence 使用原调用号回填随机模拟客户及金额，核对流式回答是否精确返回客户、金额、币种，且具备 stop 与 [DONE]。
+3. greeting 清空上一轮，仅保留系统提示，普通问候须得到非空文字，不得调用任何工具。
+
+另获五次请求额度后可追加 `--extended`。第四次随机抽取内置纯色图，携带工具清单检查识色且无工具调用。第五次要求一次选择销售订单和销售发票，并校验范围、排序和条数。此步骤不执行 ERP 查询。必须在调用前明确授权。诊断镜像读取现有代理配置，Settings 初始化还需要合法服务令牌，隔离容器可使用随机临时值。
+
+select_ms 为第一步累计耗时，answer_ms 包含前两步，first_content_ms 与 stream_ms 分别从第二次请求开始计至首个非空正文及流结束。后三步分别报告 greeting_ms、vision_ms、cross_documents_ms。elapsed_ms 为总计。不得将累计耗时再次相加。
+
+只输出别名、阶段、耗时、客户端请求数及通过状态。失败仅输出错误类别。严格格式不匹配也会失败。此结果仅反映单模型特定样本，未覆盖 ERP 授权与自动路由的完整生产环境。离线回归见 tests/test_governance.py 的 TestSyntheticProbe。
+
+
+## 只读报告预检
+
+使用 `python -m myapp_ai.report_preflight --model <主模型> --model <降级模型>`，无降级时省略后者。加载当前运行版本和已配置的治理文件，核对报告版本、评测结果、来源、数据集以及 live 模型次序和调用记录。只返回固定原因码，匹配退出 0，缺失或不匹配退出 2。该命令不发现模型、不发送推理请求、不发布策略。正式策略验证仍需检查模型健康、区域、预算和策略范围。
+
+### R4.4 本地候选核对
+
+在源码环境或 test 镜像中执行。命令不读取模型密钥，无需开启 live，不发起推理。runtime 镜像不包含评测数据集，仍使用 report_preflight。
+
+```bash
+python -m myapp_ai.evals.runner --mode offline --output /tmp/dev-offline.json
+python -m myapp_ai.evals.candidate --model gpt-5.6-luna --offline /tmp/dev-offline.json
+```
+
+有正式报告时追加 `--live <文件>`，按策略顺序重复 `--model`。工具按模式核对 core 数据集摘要、用例 ID 和场景，列出单模型用例数及其中的 Agent 用例数。多轮工具和重试可能增加实际请求。只有两份报告与发布构建提供的 MYAPP_AI_RUNTIME_REVISION、提示词和工具清单一致且通过检查才退出 0。未提供 live 或开发版本会退出 2。禁止将未提交工作树标成已发布版本。
+
+运行时策略校验与预检共享 v2 报告结构校验。每条用例必须完整覆盖报告声明的所有模型和重复序号，实际模型别名在 live 中须与配置一致，执行来源必须与模式一致，统计数须与明细相符，报告不得包含原始输出。允许按原有阈值判定的失败尝试。运行时不内置 core 用例，发布前还须在 test 镜像核对候选。以上只影响报告验收，不改变日常聊天流程。
+
+### R4.11 测试和运行镜像来源核对
+
+在编排仓根目录运行。先从发布流程独立取得完整提交号 REVISION，使用干净检出。仅接受 40 或 64 位小写十六进制 Git 提交号。不要给未提交代码指定提交号。两镜像的 release ID 默认跟随构建提交，另有跨服务发布标识时需在两个构建上同时指定 MYAPP_AI_RELEASE_ID。
+
+```bash
+set -eu
+: "${REVISION:?supply approved commit}"
+test "$(git rev-parse HEAD)" = "$REVISION"
+test -z "$(git status --porcelain --untracked-files=all)"
+for stage in test runtime; do
+  docker build --target "$stage" --build-arg MYAPP_AI_RUNTIME_REVISION="$REVISION" \
+    -t "myapp-ai:$stage-$REVISION" .
+done
+docker run --rm --network none "myapp-ai:test-$REVISION"
+python3 scripts/verify_build.py --revision "$REVISION" \
+  --test "myapp-ai:test-$REVISION" --runtime "myapp-ai:runtime-$REVISION"
+```
+
+只有计划生成离线报告时才在最后一条命令追加 `--output /受控目录/新文件.json`。父目录需存在且支持硬链接，已有文件不会被替换。命令在断网、只读容器内使用临时目录，执行 core 离线评测，核对完整性、用例、场景和清单，输出镜像 ID 和文件摘要。保留命令输出与报告，随后按 R4.4 核对正式双报告。检查失败退出 2。验证脚本自身回归使用 `python3 -m unittest scripts.test_verify_build`。
+
+开发树使用不带构建参数的 test/runtime 镜像和 `--development` 代替 `--revision "$REVISION"`。开发报告保留 unversioned，仅可用于本地验证。不要复制到正式治理目录。
+
+CI 与镜像发布工作流在原生架构核对同一提交的测试和运行镜像。通过 OCI 标签和镜像内版本、工作树 myapp_ai 文件摘要、运行契约、评测包隔离交叉验证。脚本固定使用本地镜像 ID，仅读取可信本地镜像。此项检查不涵盖远端制品签名、所有 CPU 架构或部署时的环境覆盖。发布后仍需核对仓库摘要、构建证明与实际 /readyz。

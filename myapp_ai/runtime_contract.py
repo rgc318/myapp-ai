@@ -10,6 +10,7 @@ AI_RUNTIME_CAPABILITIES = (
 	"runtime-response-metadata-v1",
 	"structured-contract-errors-v1",
 	"agent-deadline-v1",
+	"agent-image-checkpoint-v1",
 	"agent-shared-retry-v1",
 	"verified-stream-end-v1",
 )

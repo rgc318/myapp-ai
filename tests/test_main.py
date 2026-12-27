@@ -131,7 +131,7 @@ class TestMain(TestCase):
 		)
 		self.assertEqual(payload["supported_protocol_range"], ["ai-runtime-contract-v1"])
 		self.assertIn("runtime-response-metadata-v1", payload["capabilities"])
-		for capability in ("agent-deadline-v1", "agent-shared-retry-v1", "verified-stream-end-v1"):
+		for capability in ("agent-image-checkpoint-v1", "agent-deadline-v1", "agent-shared-retry-v1", "verified-stream-end-v1"):
 			self.assertIn(capability, payload["capabilities"])
 
 	def test_readiness_blocks_when_litellm_is_not_configured(self):

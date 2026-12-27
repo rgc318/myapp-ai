@@ -25,7 +25,8 @@ RUN pip check && \
 # and package installation so a new release ID does not invalidate network-heavy
 # dependency layers.
 ARG MYAPP_AI_RUNTIME_REVISION=unversioned
-ARG MYAPP_AI_RELEASE_ID=unversioned
+ARG MYAPP_AI_RELEASE_ID=${MYAPP_AI_RUNTIME_REVISION}
+LABEL org.opencontainers.image.revision=${MYAPP_AI_RUNTIME_REVISION}
 ENV MYAPP_AI_RUNTIME_REVISION=${MYAPP_AI_RUNTIME_REVISION} \
     MYAPP_AI_RELEASE_ID=${MYAPP_AI_RELEASE_ID}
 

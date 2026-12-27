@@ -10,7 +10,7 @@ import httpx
 
 from .config import Settings
 from .prompts import get_prompt_spec
-from .release_provenance import prompt_manifest, tool_manifest
+from .release_provenance import is_release_revision, prompt_manifest, tool_manifest
 
 VISION_PROBES = (
 	(
@@ -432,6 +432,60 @@ def check_model_availability(
 	}
 
 
+def _complete_attempts(report: dict, mode: str) -> bool:
+	"""Check the runner's case × alias × repeat matrix independently of gate thresholds."""
+	cases = report.get("cases")
+	summary = report["summary"]
+	dataset = report.get("dataset")
+	provenance = report.get("provenance")
+	if not isinstance(dataset, dict) or not isinstance(provenance, dict):
+		return False
+	aliases = provenance.get("requested_model_aliases")
+	if not isinstance(aliases, list) or not aliases or not all(isinstance(a, str) and a.strip() for a in aliases):
+		return False
+	if len(set(aliases)) != len(aliases) or not isinstance(cases, list) or not cases:
+		return False
+	if report.get("content_included") is not False:
+		return False
+	for count in (dataset.get("case_count"), summary.get("case_count")):
+		if type(count) is not int or count != len(cases):
+			return False
+	total = summary.get("attempt_count")
+	if type(total) is not int:
+		return False
+	repeat, remainder = divmod(total, len(cases) * len(aliases))
+	if remainder or not 1 <= repeat <= 10:
+		return False
+	expected = {(alias, number) for alias in aliases for number in range(1, repeat + 1)}
+	sources = {"live_provider", "live_tool_sandbox"} if mode == "live" else {"provider_replay", "agent_runtime_replay"}
+	seen = set()
+	passed = 0
+	for case in cases:
+		if not isinstance(case, dict) or not isinstance(case.get("id"), str) or not case["id"].strip():
+			return False
+		if case["id"] in seen:
+			return False
+		seen.add(case["id"])
+		attempts = case.get("attempts")
+		if not isinstance(attempts, list) or len(attempts) != len(expected):
+			return False
+		remaining = expected.copy()
+		for attempt in attempts:
+			if not isinstance(attempt, dict) or "output" in attempt or type(attempt.get("passed")) is not bool:
+				return False
+			alias, number = attempt.get("configured_model_alias"), attempt.get("attempt")
+			if not isinstance(alias, str) or type(number) is not int or (alias, number) not in remaining:
+				return False
+			if mode == "live" and attempt.get("model_alias") != alias:
+				return False
+			source = attempt.get("execution_source")
+			if not isinstance(source, str) or source not in sources:
+				return False
+			remaining.remove((alias, number))
+			passed += attempt["passed"]
+	return type(summary.get("passed_attempt_count")) is int and summary["passed_attempt_count"] == passed
+
+
 def _load_gate_report(
 	path_value: str, *, expected_mode: str | None = None,
 	expected_schema: str = "myapp-ai-eval-report-v2",
@@ -443,17 +497,21 @@ def _load_gate_report(
 		return None, ["The configured governed full-gate report does not exist"]
 	try:
 		report = json.loads(path.read_text(encoding="utf-8"))
-	except (OSError, json.JSONDecodeError):
+	except (OSError, ValueError, RecursionError):
 		return None, ["The configured governed full-gate report is invalid"]
+	if not isinstance(report, dict) or not isinstance(report.get("summary"), dict):
+		return None, ["The governed report structure is invalid"]
+	if expected_mode and not _complete_attempts(report, expected_mode):
+		return None, ["The governed report attempt coverage is invalid"]
 	errors = []
 	if report.get("schema_version") != expected_schema:
 		errors.append("The governed report schema is not supported")
 	if expected_mode and report.get("mode") != expected_mode:
 		errors.append(f"The governed report must use {expected_mode} mode")
 	summary = report.get("summary") or {}
-	if summary.get("gate_scope") != "full" or not summary.get("release_gate_eligible"):
+	if summary.get("gate_scope") != "full" or summary.get("release_gate_eligible") is not True:
 		errors.append("The governed report is not a full release gate")
-	if not summary.get("passed") or summary.get("threshold_failures"):
+	if summary.get("passed") is not True or summary.get("threshold_failures", []) != []:
 		errors.append("The governed report did not pass its thresholds")
 	return report, errors
 
@@ -462,7 +520,7 @@ def _report_provenance_errors(report: dict, settings: Settings) -> list[str]:
 	errors = []
 	provenance = report.get("provenance") or {}
 	current_revision = str(settings.runtime_revision or "").strip()
-	if not re.fullmatch(r"[0-9a-f]{40,64}", current_revision):
+	if not is_release_revision(current_revision):
 		errors.append("The running Orchestrator revision is not release-grade")
 	elif provenance.get("runtime_revision") != current_revision:
 		errors.append("The governed report runtime revision does not match")
@@ -471,7 +529,10 @@ def _report_provenance_errors(report: dict, settings: Settings) -> list[str]:
 	if provenance.get("tool_manifest") != tool_manifest():
 		errors.append("The governed report tool manifest does not match")
 	dataset = report.get("dataset") or {}
-	if not all(str(dataset.get(field) or "") for field in ("name", "version", "sha256")):
+	if not (
+		all(isinstance(dataset.get(field), str) and dataset[field].strip() for field in ("name", "version"))
+		and re.fullmatch(r"[0-9a-f]{64}", str(dataset.get("sha256") or ""))
+	):
 		errors.append("The governed report dataset fingerprint is incomplete")
 	return errors
 
@@ -491,16 +552,6 @@ def _report_dataset_identity(report: dict) -> tuple[str, str, str]:
 		str(dataset.get("version") or ""),
 		str(dataset.get("sha256") or ""),
 	)
-
-
-def _report_uses_model(report: dict, model_alias: str) -> bool:
-	aliases = {
-		str(attempt.get("configured_model_alias") or attempt.get("model_alias") or "")
-		for case in report.get("cases", [])
-		for attempt in case.get("attempts", [])
-		if isinstance(attempt, dict)
-	}
-	return model_alias in aliases
 
 
 def validate_policy(settings: Settings, policy: dict) -> dict:
@@ -556,9 +607,6 @@ def validate_policy(settings: Settings, policy: dict) -> dict:
 			]))
 			if _report_model_aliases(gate_report) != expected_aliases:
 				gate_errors.append("The live full gate model aliases do not match the policy")
-			for alias in expected_aliases:
-				if not _report_uses_model(gate_report, alias):
-					gate_errors.append(f"The live full gate did not execute model alias {alias}")
 			if offline_report and _report_dataset_identity(gate_report) != _report_dataset_identity(
 				offline_report
 			):
