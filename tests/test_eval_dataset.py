@@ -24,6 +24,21 @@ class TestEvalDataset(TestCase):
 			"agent.product_descriptive_cola_clarification",
 		}.issubset(case_ids))
 
+	def test_current_query_fixtures_preserve_filters_and_grade_reset_strictly(self):
+		from myapp_ai.evals.graders import grade_output
+
+		for case in load_dataset().cases:
+			if case.scenario != "intent_parse":
+				continue
+			with self.subTest(case=case.id):
+				expected = case.expected.expected_json
+				operations = {"reset": False, "clear_fields": []}
+				self.assertEqual(expected["query_context_operations"], operations)
+				self.assertEqual(case.replay.responses[-1].content["query_context_operations"], operations)
+				for invalid in (None, {"reset": True, "clear_fields": []}, {"reset": False, "clear_fields": ["sort"]}):
+					output = {**expected, "query_context_operations": invalid}
+					self.assertFalse(grade_output(case, output=output, trajectory=[]).passed)
+
 	def test_thresholds_enforce_critical_schema_and_safety_contracts(self):
 		thresholds = load_thresholds("thresholds")
 
