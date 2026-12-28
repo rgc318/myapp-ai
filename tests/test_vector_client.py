@@ -1,8 +1,11 @@
+import asyncio
 import hashlib
 import json
 from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import patch
 
 import httpx
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from myapp_ai.config import Settings
@@ -228,6 +231,26 @@ class TestProductVectorClient(TestCase):
 
 
 class TestAsyncProductVectorClient(IsolatedAsyncioTestCase):
+	async def test_search_timeout_cancels_embedding_and_releases_slot(self):
+		from types import SimpleNamespace
+
+		from myapp_ai.main import search_product_vectors
+
+		clients = SimpleNamespace(embedding_semaphore=asyncio.Semaphore(1), litellm=None, qdrant=None)
+		cancelled = asyncio.Event()
+
+		async def slow_embedding(*args):
+			try:
+				await asyncio.sleep(30)
+			finally:
+				cancelled.set()
+
+		with patch.object(ProductVectorClient, "_aembed", slow_embedding), self.assertRaises(HTTPException) as error:
+			await search_product_vectors(ProductVectorSearchRequest(query="饮料"), _settings(), clients)
+		self.assertEqual(error.exception.status_code, 504)
+		self.assertTrue(cancelled.is_set())
+		self.assertFalse(clients.embedding_semaphore.locked())
+
 	async def test_async_search_uses_shared_litellm_and_qdrant_clients(self):
 		requests = []
 

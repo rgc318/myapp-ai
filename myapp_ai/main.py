@@ -767,9 +767,12 @@ async def search_product_vectors(
 	try:
 		await asyncio.wait_for(clients.embedding_semaphore.acquire(), timeout=0.05)
 		try:
-			matches = await ProductVectorClient(
+			client = ProductVectorClient(
 				settings, litellm_async_client=clients.litellm, qdrant_async_client=clients.qdrant,
-			).asearch(request)
+			)
+			matches = await asyncio.wait_for(client.asearch(request), timeout=2.5)
+		except TimeoutError as error:
+			raise HTTPException(status_code=504, detail={"code": "AI_VECTOR_SEARCH_TIMEOUT"}) from error
 		finally:
 			clients.embedding_semaphore.release()
 	except TimeoutError as error:

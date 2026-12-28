@@ -145,7 +145,8 @@ class IntentParseCandidate(BaseModel):
 	]
 	confidence: float = Field(ge=0, le=1)
 	product_query: str | None = Field(max_length=200)
-	product_search_scope: Literal["matching", "catalog"] = "matching"
+	match_mode: Literal["auto", "exact", "contains", "semantic"] = "auto"
+	product_search_scope: Literal["matching", "catalog", "catalog_created"] = "matching"
 	product_terms: list[str] = Field(default_factory=list, max_length=8)
 	product_hypotheses: list[str] = Field(default_factory=list, max_length=5)
 	product_attributes: ProductSearchAttributes = Field(default_factory=ProductSearchAttributes)

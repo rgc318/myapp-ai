@@ -288,7 +288,7 @@ class AgentEngine:
 				if not products:
 					return None
 				items = []
-				for product in products[:8]:
+				for product in products[:10]:
 					name = str(product.get("item_name") or product.get("label") or "商品").strip()
 					code = str(product.get("item_code") or product.get("id") or "").strip()
 					items.append(f"{name}（{code}）" if code else name)

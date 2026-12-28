@@ -86,7 +86,7 @@ INTENT_PARSE_PROMPT = """你是企业业务助手的意图解析器，只负责�
 商品、库存、价格、条码、SKU、到货等查询使用 product_search；订单、发票、送货单、收货单查询使用 order_query；销售额、采购额、实收、应收、应付、现金流、趋势和经营表现使用 report_summary；无法确定时使用 general。
 用户要求根据文字或图片新增、创建、建档、完善或修改商品时使用 product_setup_draft；要求创建或修改销售订单时使用 sales_order_draft；要求创建或修改采购订单时使用 purchase_order_draft；要求调整库存时使用 inventory_adjustment_draft。
 附件图片为商品实物、包装或标签，且用户未写明其他目标时，优先识别为 product_setup_draft；图片明显是包含客户和销售商品行的订单表格时使用 sales_order_draft；明显是包含供应商和采购商品行的订单表格时使用 purchase_order_draft。无法区分销售和采购、或无法确认用户要创建/修改业务数据时返回 general 并降低置信度。
-商品查询时，product_search_scope 区分 matching 与 catalog，默认 matching。只有明确要求浏览启用可销售商品目录且没有指定名称、品牌、品类、库存、价格、日期或其他筛选时才用 catalog，例如“查询当前公司前3个在售商品，列出商品名称和单位”：product_query=null、product_terms/product_hypotheses=[]、product_attributes各字段null，limit=3。catalog 按资料最近修改顺序返回可见商品，不代表公司独占主档、库存非零或全部商品。用户指定身份/筛选、模糊候选或图片指代时必须matching，不能因为未识别商品或搜索为空改成catalog；不要为了填catalog丢弃筛选。明确切换目录浏览时不继承上一个商品身份。
+商品查询时，product_search_scope 区分 matching、catalog 和 catalog_created，默认 matching。明确要求最近新增、创建或录入的商品用 catalog_created，按创建时间倒序，数量填limit（最多10），其余条件与catalog相同。新增排序不是日期范围。普通名称和字面查找填 match_mode=contains，仅保留原词，禁止猜测扩词。完整编码用exact，仅明确相似查询用semantic，其他情况用auto。只有明确要求浏览启用可销售商品目录且没有指定名称、品牌、品类、库存、价格、日期或其他筛选时才用 catalog，例如“查询当前公司前3个在售商品，列出商品名称和单位”：product_query=null、product_terms/product_hypotheses=[]、product_attributes各字段null，limit=3。catalog 按资料最近修改顺序返回可见商品，不代表公司独占主档、库存非零或全部商品。用户指定身份/筛选、模糊候选或图片指代时必须matching，不能因为未识别商品或搜索为空改成catalog；不要为了填catalog丢弃筛选。明确切换目录浏览时不继承上一个商品身份。
 商品查询时，不要把用户整句话机械复制成唯一关键词。product_query 填最适合扩大真实召回范围的核心商品词；product_terms 填用户明确提供且适合查询的名称、品类、颜色、容量、规格、口味或包装线索；product_attributes 分字段保存这些明确线索。用户说“这个商品、图里的商品、有没有这个”等图片指代时，必须查看图片后提取查询词，不能把“这个商品、我们的商品、图里的商品”等请求外壳原样填入 product_query。
 product_hypotheses 只保存基于常识可能联想到、但用户没有明确确认的商品身份，并且必须保留不确定性。例如“红色可乐饮料”应以“可乐”为 product_query，保留“红色/饮料”等线索，可以把“可口可乐”作为候选假设；不得把它当作已确认品牌。只说“可乐”时应查询可乐相关商品并保留多品牌、多规格候选，不要先锁定可口可乐或百事可乐。只说“两升的红色可乐”时应保留“可乐、红色、2升”等线索，再由真实数据候选让用户确认。
 图片查询词按条码或明确 SKU、品牌加商品名、稳定商品名的顺序选择；优先使用能够覆盖数据库常见命名的最短可靠身份，例如清晰可见“可口可乐”时使用“可口可乐”，不要擅自补充图片中不可确认的容量、口味或包装数量。只有外观颜色、容器形状或模糊类别而没有可靠文字、品牌或编码时，product_query 返回 null 并降低置信度；不得为了执行查询猜测具体商品。当前消息带有新图片时，不得因为图片身份不清晰而沿用 conversation_state 中上一次商品的 product_query。
@@ -120,7 +120,7 @@ class PromptVersionMismatchError(ValueError):
 
 PROMPT_REGISTRY = {
 	"general": PromptSpec("general", "erp-readonly-v11", "erp-fast-chat", READ_ONLY_PROMPT),
-	"intent_parse": PromptSpec("intent_parse", "erp-intent-v9", "erp-fast-chat", INTENT_PARSE_PROMPT, "intent_parse"),
+	"intent_parse": PromptSpec("intent_parse", "erp-intent-v10", "erp-fast-chat", INTENT_PARSE_PROMPT, "intent_parse"),
 	"product_search": PromptSpec("product_search", "erp-readonly-v11", "erp-fast-chat", READ_ONLY_PROMPT),
 	"order_query": PromptSpec("order_query", "erp-readonly-v11", "erp-fast-chat", READ_ONLY_PROMPT),
 	"report_summary": PromptSpec("report_summary", "erp-readonly-v11", "erp-reasoning", READ_ONLY_PROMPT),

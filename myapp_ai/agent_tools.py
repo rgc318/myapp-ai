@@ -6,18 +6,18 @@ from .agent_guardrails import AgentRuntimeError
 
 TOOL_REGISTRY = {
 	"search_products": {
-		"version": "v3",
+		"version": "v4",
 		"approval": {"required": False, "risk_level": "L1_READ_ONLY"},
 		"type": "function",
 		"function": {
 			"name": "search_products",
-			"description": "在当前用户与公司权限范围内查询商品。按字面包含查询时用contains。仅查名称填item_name，明确要求查名称和昵称时search_fields填item_name和nickname。每次最多返回8条，用户要求全部时也不得超过8条。query_scope=matching默认按关键词与语义匹配：query填核心商品词，query_variants填明确线索，hypotheses保留未确认身份，attributes保存明确属性。只有用户明确浏览无身份/库存/价格/日期等筛选的在售商品目录时用catalog，query必须空，线索列表/字段空，match_mode=auto/search_fields=[]；按资料最近修改返回启用可销售主档，在售不代表库存非零或公司独占。图片不明确或匹配失败不得改catalog。模糊匹配须用户确认，不擅自选第一条；首次空结果可修正一次，第二次停止。",
+			"description": "在当前用户与公司权限范围内查询商品。按字面包含查询时用contains。仅查名称填item_name，明确要求查名称和昵称时search_fields填item_name和nickname。每次最多10条。名称或字面查找用contains，空结果不得放宽条件。仅描述性或明确相似请求用semantic。query_scope=matching按关键词匹配：query填核心商品词，query_variants填明确线索，hypotheses保留未确认身份，attributes保存明确属性。只有用户明确浏览无身份/库存/价格/日期等筛选的在售商品目录时按修改倒序用catalog，最近新增/创建按创建倒序用catalog_created，二者query必须空，线索列表/字段空，match_mode=auto/search_fields=[]；返回启用可销售主档，在售不代表库存非零或公司独占。图片不明确或匹配失败不得改catalog。模糊匹配须用户确认，不擅自选第一条；首次空结果可修正一次，第二次停止。",
 			"strict": True,
 			"parameters": {
 				"type": "object",
 				"properties": {
-					"query": {"type": "string", "maxLength": 500, "description": "matching填核心商品召回词，catalog必须空字符串。"},
-					"query_scope": {"type": "string", "enum": ["matching", "catalog"]},
+					"query": {"type": "string", "maxLength": 500, "description": "matching填核心商品召回词，两种目录查询必须空字符串。"},
+					"query_scope": {"type": "string", "enum": ["matching", "catalog", "catalog_created"]},
 					"query_variants": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 140}, "maxItems": 8},
 					"hypotheses": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 140}, "maxItems": 5},
 					"attributes": {
@@ -40,7 +40,7 @@ TOOL_REGISTRY = {
 						"items": {"type": "string", "enum": ["barcode", "item_code", "item_name", "nickname", "specification", "brand", "item_group"]},
 						"maxItems": 7,
 					},
-					"limit": {"type": "integer", "minimum": 1, "maximum": 8},
+					"limit": {"type": "integer", "minimum": 1, "maximum": 10},
 				},
 				"required": ["query", "query_scope", "query_variants", "hypotheses", "attributes", "match_mode", "search_fields", "limit"],
 				"additionalProperties": False,
@@ -186,7 +186,7 @@ def validate_model_arguments(tool: str, arguments: dict) -> dict:
 			nullable = {k: None for k, v in fields["attributes"]["properties"].items() if "null" in v["type"]}
 			arguments["attributes"] = {**nullable, **attrs}
 		value = arguments.get("limit")
-		if isinstance(value, str) and re.fullmatch(r"[1-8]", value):
+		if isinstance(value, str) and re.fullmatch(r"[1-9]|10", value):
 			arguments["limit"] = int(value)
 	return validate_tool_arguments(tool, arguments)
 
@@ -210,7 +210,7 @@ def validate_tool_arguments(tool: str, arguments: dict) -> dict:
 		}
 	_validate_schema(arguments, definition["function"]["parameters"], path=tool)
 	if tool == "search_products":
-		catalog = arguments["query_scope"] == "catalog"
+		catalog = arguments["query_scope"] != "matching"
 		if (not catalog and not arguments["query"].strip()) or (catalog and (
 			arguments["query"].strip() or arguments["query_variants"] or arguments["hypotheses"]
 			or any(v not in (None, "") for v in arguments["attributes"].values())

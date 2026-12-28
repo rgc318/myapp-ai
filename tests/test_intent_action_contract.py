@@ -37,6 +37,6 @@ class TestIntentActionContract(TestCase):
 
 	def test_prompt_declares_action_and_reset_semantics(self):
 		prompt = get_prompt_spec("intent_parse")
-		self.assertEqual(prompt.version, "erp-intent-v9")
+		self.assertEqual(prompt.version, "erp-intent-v10")
 		self.assertIn("不能为了适配场景把动作改写", prompt.text)
 		self.assertIn("query_context_operations", prompt.text)

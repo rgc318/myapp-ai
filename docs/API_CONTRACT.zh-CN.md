@@ -22,13 +22,17 @@ Frappe 的新只读入口复用现有 Agent 请求和工具协议。AgentEngine 
 
 单次 AgentEngine 调用的非流式决策与后续 SSE 建连共享最多一次瞬时重试，受 provider_max_attempts 进一步限制。仅限建立连接失败及可重试 HTTP 状态，读取超时和已开始的流均不重放。显式恢复会建立新的调用预算。该限制不覆盖独立模型代理内部重试或独立草稿服务。
 
-当前 `erp-intent-v9` 继承v8的可空 `action_contract`（`ai-action-contract-v1`），保留 execute_request/inquire/negate/clarify、原始 operations、target_count 和 has_preserve_targets，以及 `product_targets[]` 与 `preserve_product_targets[]`（各最多 20 项，每项 query + 当前原文连续 evidence）。商品 enable/disable/delete 仍识别为 `product_setup_draft` 意图，由 Backend 将完整契约路由到独立人工确认计划；模型不能直接执行、生成确认或把 delete/cancel/merge 改成 update。缺少完整目标或当前证据时 Backend 失败关闭。
+当前 `erp-intent-v10` 继承v8的可空 `action_contract`（`ai-action-contract-v1`），保留 execute_request/inquire/negate/clarify、原始 operations、target_count 和 has_preserve_targets，以及 `product_targets[]` 与 `preserve_product_targets[]`（各最多 20 项，每项 query + 当前原文连续 evidence）。商品 enable/disable/delete 仍识别为 `product_setup_draft` 意图，由 Backend 将完整契约路由到独立人工确认计划；模型不能直接执行、生成确认或把 delete/cancel/merge 改成 update。缺少完整目标或当前证据时 Backend 失败关闭。
 
 `query_context_operations` 包含 reset 与 clear_fields。意图生成预算同步/异步均为 4096 completion tokens，以容纳多目标证据；这是输出上限，不是每次固定消耗。Backend/Orchestrator版本兼容遵守下方协议协商规则。Schema 测试覆盖目标/保留序列化、空字段、未知确认字段和超量目标。
 
+v10 的 match_mode 默认为 auto，支持 exact、contains、semantic。search_products v4 与兼容解析共同新增 catalog_created，沿用 catalog 的空条件限制，按创建时间倒序读取。catalog 仍按修改时间。单次最多 10 条，matching 未找到名称不得自动改查目录。contains 和 exact 仅查原词。普通名称查询不因无匹配而触发语义检索。工具模式直接使用工具参数，无需 intent_parse。
+
+在线商品向量接口取得并发名额后，embedding 和 Qdrant 共用 2.5 秒，超时取消等待并返回 504 AI_VECTOR_SEARCH_TIMEOUT，释放并发名额。名额不足仍返回 429。索引写入不使用这个预算。取消本地调用不能保证第三方停止处理。
+
 v9新增 `product_search_scope: matching | catalog`，默认matching。仅用户明确浏览没有身份/属性/库存/价格/日期等筛选的启用可销售目录时使用catalog，例如“查询当前公司前3个在售商品，列出商品名称和单位”，同时product_query=null、terms/hypotheses为空、attributes各字段为空。目录按最近修改返回有权商品，不表示有库存、公司独占主档或完整目录；图片身份不清、匹配失败均不得改成catalog。Backend最终核对范围，不允许为填目录而丢弃筛选；显式目录切换不继承旧商品身份。
 
-`search_products`现为工具v3，严格Schema增加必填 `query_scope`。matching必须有非空query；catalog必须空query、空变体/假设/属性、match_mode=auto及空search_fields，范围不符在调用ERP前拒绝。旧内部调用缺scope默认matching。先升级Backend接收范围再启用新Runtime；新工具Schema/hash/Prompt使旧治理报告失效，须为同一不可变revision重新完成full gate，旧检查点也继续核对原版本，不可放宽恢复握手。
+`search_products` 在 v3，严格Schema增加必填 `query_scope`。matching必须有非空query；catalog必须空query、空变体/假设/属性、match_mode=auto及空search_fields，范围不符在调用ERP前拒绝。旧内部调用缺scope默认matching。先升级Backend接收范围再启用新Runtime；新工具Schema/hash/Prompt使旧治理报告失效，须为同一不可变revision重新完成full gate，旧检查点也继续核对原版本，不可放宽恢复握手。
 
 模型 availability 请求支持 `mode: basic | full`，默认 full 兼容旧调用方。basic 只发最小 Chat/Embedding 请求，不探测工具、结构化或视觉；调用方必须保留已有能力快照，不将 basic 返回的能力默认值解释为“不支持”。full 保持原完整探测。后台队列、持久化、进度和取消归属 Backend，不在 Orchestrator 内保存任务。
 

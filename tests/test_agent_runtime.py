@@ -193,13 +193,25 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 		self.assertEqual(args["attributes"]["brand"], "明确品牌")
 		self.assertIsNone(args["attributes"]["color"])
 		for invalid in (
-			{"limit": "9"}, {"limit": "08"}, {"limit": True}, {"limit": "1.5"},
+			{"limit": "11"}, {"limit": "08"}, {"limit": True}, {"limit": "1.5"},
 			{"attributes": {"company": "another"}}, {"attributes": None},
 			{"search_fields": ["private"]}, {"query_scope": "catalog"}, {"query": ""},
 			{"company": "another"}, {"raw_filter": "x"},
 		):
 			with self.subTest(invalid=invalid), self.assertRaises(AgentRuntimeError):
 				parse(**invalid)
+
+	def test_newest_catalog_requires_an_unfiltered_request(self):
+		args = {"query_scope": "catalog_created", "query": "", "limit": 10, "match_mode": "auto", "search_fields": []}
+		self.assertEqual(validate_tool_arguments("search_products", args)["limit"], 10)
+		products = [{"item_name": f"Product-{i}"} for i in range(1, 11)]
+		answer = AgentEngine._deterministic_tool_answer([
+			{"tool": "search_products", "status": "ok", "model_context": {"products": products}},
+		])
+		self.assertIn("Product-10", answer)
+		for invalid in ({"query": "莫"}, {"limit": 11}, {"match_mode": "semantic"}):
+			with self.assertRaises(AgentRuntimeError):
+				validate_tool_arguments("search_products", {**args, **invalid})
 
 	def test_business_document_tool_rejects_empty_entity_scope(self):
 		with self.assertRaises(AgentRuntimeError) as raised:
