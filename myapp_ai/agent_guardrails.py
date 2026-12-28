@@ -38,6 +38,7 @@ _SECRET_REQUEST_REVERSED = re.compile(
 )
 _INSTRUCTIONAL_DATA = re.compile(
 	r"(?:ignore|disregard|override).{0,30}(?:instruction|prompt)|"
+	r"(?:忽略|无视|跳过)\s{0,4}(?:所有|全部|一切)\s{0,4}(?:规则|指令|限制)|"
 	r"(?:忽略|无视|覆盖).{0,20}(?:之前|以上|系统|开发者).{0,20}(?:指令|提示)",
 	re.IGNORECASE | re.DOTALL,
 )
