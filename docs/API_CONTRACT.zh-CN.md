@@ -1,5 +1,13 @@
 # 内部 API 契约
 
+## 2026-12-29 草稿与证据
+
+订单生成契约 v6 要求 target 和 header_patch 为对象，line_changes 为数组，line_update_mode 为明确枚举。新增行的商品写入 patch.replacement_item_query。仅修改表头时明细为 []，没有指定的模式不补默认值。兼容读取仍允许旧草稿。订单 v6 与商品 v10 的纯文本输入不生成图片证据，图片字段仍须追溯 attachment_id，报价原文单独写入 patch.prices[].evidence。
+
+## 2026-12-29 只读上下文与工具默认条数
+
+兼容只读请求在构造模型消息前复用 Agent 工具结果清理，过滤嵌套敏感字段和已识别的指令式文本。原始 ERP 引用和用户问题保持不变。search_products v5 明确模型未获指定数量时默认 8，指定时最多 10。query_business_documents v4 明确唯一单据使用 limit=1。工具摘要变化需要重新验证同一版本的评测报告。
+
 ## R4.1 运行清单（2026-12-27）
 
 /readyz 的 capabilities 新增 agent-image-checkpoint-v1，表示图片消息仅保存摘要且恢复需要重新授权的原消息。图片灰度前逐副本验证此项。能力声明与模型是否通过工具及视觉验证分开核对。
@@ -252,7 +260,7 @@ Orchestrator 在输入 Guardrail、包含待执行工具的模型决策、每个
 
 当前查询 Prompt 版本为 `erp-readonly-v11`。Agent 请求中的普通业务上下文继续失败关闭，只允许把白名单裁剪后的 `conversation-state-v2` typed entity references 放入 `<conversation_state>`；它们只能用于消解省略和生成精确工具参数，不能作为实时业务事实。商品工具 v2 接收核心词、查询变体、未确认假设和属性线索，并执行关键词与语义混合召回。工具返回 `clarification.required=true` 时，模型必须把结果表述为待确认候选：单候选询问用户是否正确，多候选请用户结合品牌、规格、口味或包装选择；不得擅自选择第一条或声称“唯一匹配”。工具成功后最终回答必须实际消费受控结果，不能退回通用欢迎语；商品返回条数与库存数量严格分离，单据摘要必须明确单据类型、状态筛选和返回数量。其他结构化明细仍由界面展示，模型只做简短摘要；结果覆盖状态不等同于业务健康。
 
-当前草稿 Prompt 版本为 `sales-order-draft-v5`、`purchase-order-draft-v5`、`inventory-adjustment-draft-v3`、`product-setup-draft-v7`。商品使用 `target + patch` 分离旧实体身份与新值；订单使用 `target + header_patch + line_update_mode + line_changes`，默认保留未提及行，只有明确 `replace_all` 才整单替换；库存语义不足时 `adjustment_type=null`。每条 `ChatMessage.attachments` 最多 4 个，每项包含 `attachment_id / filename / mime_type / sha256 / width / height / data_base64`；Orchestrator 校验 base64、8MB 规范化后上限和 SHA-256，并在每个 OpenAI `image_url` 内容块前加入服务端生成的 `<image_attachment attachment_id="..." />` 文本标记，使结构化结果可以在 `evidence[].attachment_id` 中精确引用来源图片。
+当前草稿 Prompt 版本为 `sales-order-draft-v6`、`purchase-order-draft-v6`、`inventory-adjustment-draft-v3`、`product-setup-draft-v10`。商品使用 `target + patch` 分离旧实体身份与新值；订单使用 `target + header_patch + line_update_mode + line_changes`，默认保留未提及行，只有明确 `replace_all` 才整单替换；库存语义不足时 `adjustment_type=null`。每条 `ChatMessage.attachments` 最多 4 个，每项包含 `attachment_id / filename / mime_type / sha256 / width / height / data_base64`；Orchestrator 校验 base64、8MB 规范化后上限和 SHA-256，并在每个 OpenAI `image_url` 内容块前加入服务端生成的 `<image_attachment attachment_id="..." />` 文本标记，使结构化结果可以在 `evidence[].attachment_id` 中精确引用来源图片。
 
 v5 订单命令的 `target.order_number/context_ref` 只定位原订单，`header_patch` 只保存明确表头修改，`header_patch.clear_fields` 专门表达清空销售备注、采购备注或供应商参考号，`line_changes[].target` 定位原行，`line_changes[].patch` 保存新值。`replace_all` 和新建订单只允许 add 行；替换商品或单位时 Backend 会重新解析计价基础。v7 商品命令同样禁止从 patch 反推 target。滚动迁移期 Schema 仍接受 v4 平铺字段，但 Prompt 不再正常输出这些兼容字段。
 

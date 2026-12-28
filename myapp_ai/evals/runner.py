@@ -29,6 +29,9 @@ from .dataset import DatasetBundle, EvalConfigurationError, load_dataset, load_t
 from .graders import grade_output
 from .models import EvalCase, ReplayResponse, ThresholdConfig
 
+# Native schema plus one format fallback on HTTP 400, excluding transport retries.
+INTENT_FORMAT_ATTEMPTS = 2
+
 STRUCTURED_SCENARIOS = {
 	"intent_parse",
 	"sales_order_draft",
@@ -392,6 +395,17 @@ async def _invoke_agent_case(
 			)
 
 
+async def _invoke_intent(client: LiteLLMClient, request: ChatRequest):
+	"""Use the same structured-output fallback as the deployed async endpoint."""
+	async with httpx.AsyncClient(
+		base_url=client.settings.litellm_base_url,
+		timeout=client.settings.timeout_seconds,
+		transport=client.transport,
+	) as model_http:
+		parser = LiteLLMClient(client.settings, async_client=model_http, langfuse_client=client.langfuse)
+		return await parser.aparse_intent(request)
+
+
 def _invoke_case(case: EvalCase, *, settings: Settings, mode: str) -> tuple[InvocationOutcome, LiteLLMClient]:
 	if "agent" in case.tags:
 		return asyncio.run(_invoke_agent_case(case, settings=settings, mode=mode))
@@ -421,7 +435,7 @@ def _invoke_case(case: EvalCase, *, settings: Settings, mode: str) -> tuple[Invo
 			result = client.build_product_setup_draft(request)
 			output = result.draft.model_dump(mode="json")
 		elif case.scenario == "intent_parse":
-			result = client.parse_intent(request)
+			result = asyncio.run(_invoke_intent(client, request))
 			output = result.intent.model_dump(mode="json")
 		else:
 			result = client.chat(request)

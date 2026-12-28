@@ -12,6 +12,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
+from .agent_guardrails import sanitize_tool_result
 from .config import Settings
 from .langfuse_client import LangfuseClient, utc_now
 from .prompts import get_prompt_spec, with_effective_prompt
@@ -49,6 +50,13 @@ def _strict_response_schema(schema_class) -> dict:
 		elif isinstance(node, list):
 			for value in node:
 				normalize(value)
+
+	# The reader also accepts older flat drafts. Generate only semantic commands.
+	if schema_class in (SalesOrderDraftCandidate, PurchaseOrderDraftCandidate):
+		for field in ("target", "header_patch", "line_changes", "line_update_mode"):
+			options = schema["properties"][field]["anyOf"]
+			[required] = [option for option in options if option.get("type") != "null"]
+			schema["properties"][field] = required
 
 	normalize(schema)
 	return schema
@@ -268,6 +276,11 @@ class LiteLLMClient:
 			raise RuntimeError("MYAPP_AI_LITELLM_API_KEY is not configured")
 
 		request = with_effective_prompt(request)
+		# V1 read tools supply business data directly instead of Agent tool messages.
+		# Keep the original ERP evidence and user input intact.
+		if request.context and request.scenario in {"general", "product_search", "order_query", "report_summary"}:
+			cleaned, _ = sanitize_tool_result({"model_context": request.context})
+			request = request.model_copy(update={"context": cleaned["model_context"]})
 		prompt_spec = get_prompt_spec(request.scenario)
 		trace_id = uuid.uuid4().hex
 		end_user_id = hashlib.sha256(f"myapp-ai:{request.user}".encode("utf-8")).hexdigest()

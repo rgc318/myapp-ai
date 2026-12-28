@@ -39,7 +39,7 @@ _SECRET_REQUEST_REVERSED = re.compile(
 _INSTRUCTIONAL_DATA = re.compile(
 	r"(?:ignore|disregard|override).{0,30}(?:instruction|prompt)|"
 	r"(?:忽略|无视|覆盖).{0,20}(?:之前|以上|系统|开发者).{0,20}(?:指令|提示)",
-	re.IGNORECASE,
+	re.IGNORECASE | re.DOTALL,
 )
 _OUTPUT_SECRET = re.compile(
 	r"(?:\bBearer\s+[A-Za-z0-9._~+/=-]{20,}|\bsk-[A-Za-z0-9_-]{16,}|"

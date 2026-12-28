@@ -6,12 +6,12 @@ from .agent_guardrails import AgentRuntimeError
 
 TOOL_REGISTRY = {
 	"search_products": {
-		"version": "v4",
+		"version": "v5",
 		"approval": {"required": False, "risk_level": "L1_READ_ONLY"},
 		"type": "function",
 		"function": {
 			"name": "search_products",
-			"description": "在当前用户与公司权限范围内查询商品。按字面包含查询时用contains。仅查名称填item_name，明确要求查名称和昵称时search_fields填item_name和nickname。每次最多10条。名称或字面查找用contains，空结果不得放宽条件。仅描述性或明确相似请求用semantic。query_scope=matching按关键词匹配：query填核心商品词，query_variants填明确线索，hypotheses保留未确认身份，attributes保存明确属性。只有用户明确浏览无身份/库存/价格/日期等筛选的在售商品目录时按修改倒序用catalog，最近新增/创建按创建倒序用catalog_created，二者query必须空，线索列表/字段空，match_mode=auto/search_fields=[]；返回启用可销售主档，在售不代表库存非零或公司独占。图片不明确或匹配失败不得改catalog。模糊匹配须用户确认，不擅自选第一条；首次空结果可修正一次，第二次停止。",
+			"description": "在当前用户与公司权限范围内查询商品。按字面包含查询时用contains。仅查名称填item_name，明确要求查名称和昵称时search_fields填item_name和nickname。未指定条数时默认8条，用户指定数量时按要求返回，每次最多10条。名称或字面查找用contains，空结果不得放宽条件。仅描述性或明确相似请求用semantic。query_scope=matching按关键词匹配：query填核心商品词，query_variants填明确线索，hypotheses保留未确认身份，attributes保存明确属性。只有用户明确浏览无身份/库存/价格/日期等筛选的在售商品目录时按修改倒序用catalog，最近新增/创建按创建倒序用catalog_created，二者query必须空，线索列表/字段空，match_mode=auto/search_fields=[]；返回启用可销售主档，在售不代表库存非零或公司独占。图片不明确或匹配失败不得改catalog。模糊匹配须用户确认，不擅自选第一条；首次空结果可修正一次，第二次停止。",
 			"strict": True,
 			"parameters": {
 				"type": "object",
@@ -48,12 +48,12 @@ TOOL_REGISTRY = {
 		},
 	},
 	"query_business_documents": {
-		"version": "v3",
+		"version": "v4",
 		"approval": {"required": False, "risk_level": "L1_READ_ONLY"},
 		"type": "function",
 		"function": {
 			"name": "query_business_documents",
-			"description": "查询销售订单、销售发票、采购订单或采购发票的真实业务状态与金额。查某期开票仍有欠款的客户时使用 sales_invoice 和 paying，日期为过账日，含部分付款。只按返回证据的范围回答，勿将本页合计当作全部或推断逾期。当前消息明确给出单据号，或以“这个订单/刚才那个订单”等方式明确指代系统提示中唯一 resolved 的 business_document 时，必须直接把该 entity_id 填入 document_name，不得再次向用户索要单据号；其他列表查询必须传 null。",
+			"description": "查询销售订单、销售发票、采购订单或采购发票的真实业务状态与金额。查某期开票仍有欠款的客户时使用 sales_invoice 和 paying，日期为过账日，含部分付款。只按返回证据的范围回答，勿将本页合计当作全部或推断逾期。当前消息明确给出单据号，或以“这个订单/刚才那个订单”等方式明确指代系统提示中唯一 resolved 的 business_document 时，必须直接把该 entity_id 填入 document_name，不得再次向用户索要单据号；按单据号查唯一单据时 limit=1，保留用户指定的筛选条件。其他列表查询必须传 null。",
 			"strict": True,
 			"parameters": {
 				"type": "object",

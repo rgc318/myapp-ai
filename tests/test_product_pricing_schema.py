@@ -23,7 +23,7 @@ class TestProductPricingSchema(TestCase):
 				ProductSetupPatchCandidate.model_validate({"prices": [row]})
 
 	def test_prompt_contract_and_unsupported_conditions(self):
-		self.assertEqual(PROMPT_REGISTRY["product_setup_draft"].version, "product-setup-draft-v9")
+		self.assertEqual(PROMPT_REGISTRY["product_setup_draft"].version, "product-setup-draft-v10")
 		self.assertIn("pricing_unresolved", PROMPT_REGISTRY["product_setup_draft"].text)
 		self.assertEqual(ProductSetupPatchCandidate(pricing_unresolved=["数量阶梯价格待处理"]).pricing_unresolved, ["数量阶梯价格待处理"])
 
