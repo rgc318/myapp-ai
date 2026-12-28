@@ -18,7 +18,7 @@ from .agent_guardrails import (
 	sanitize_tool_result,
 )
 from .agent_tool_client import AgentToolClient
-from .agent_tools import tool_approval_policy, tool_definitions, validate_tool_arguments
+from .agent_tools import tool_approval_policy, tool_definitions, validate_model_arguments, validate_tool_arguments
 from .langfuse_client import utc_now
 from .litellm_client import AgentRetryBudget, IncompleteStream, LiteLLMClient, StreamTermination
 from .schemas import AgentCheckpoint, AgentRequest, AgentResponse, AgentStep, ChatMessage, TokenUsage
@@ -210,6 +210,11 @@ class AgentEngine:
 			instructions.append(
 				"商品结果数量只能明确写成返回结果数或匹配商品数；"
 				"工具没有库存字段时不得写成库存、现有数量或可用数量。"
+			)
+		if len(tools) > 1:
+			instructions.append(
+				"分别回答已查询的各项，逐项说明有无结果。不同工具的数字、单位和筛选范围不可混用。"
+				"不要把公司范围的报表指标归到某个商品名下。"
 			)
 		if "query_business_documents" in tools:
 			instructions.append(
@@ -661,7 +666,7 @@ class AgentEngine:
 				raise AgentRuntimeError(
 					"AI_AGENT_TOOL_ARGUMENTS_INVALID", "Agent 工具参数必须是对象。",
 				)
-			arguments = validate_tool_arguments(name, arguments)
+			arguments = validate_model_arguments(name, arguments)
 			result.append({
 				"id": call_id,
 				"type": "function",
@@ -1182,6 +1187,7 @@ class AgentEngine:
 				content = str(message.get("content") or "").strip()
 				if not content:
 					raise RuntimeError("Agent model returned neither tool calls nor a final answer")
+				fallback = None
 				try:
 					self._check_output(
 						content, tool_results=tool_results, company=request.company,
@@ -1189,72 +1195,80 @@ class AgentEngine:
 				except AgentRuntimeError as error:
 					if error.code != "AI_AGENT_OUTPUT_GROUNDING_FAILED":
 						raise
-					rewrite_started_at = utc_now()
-					rewrite_payload = {
-						**payload,
-						"messages": [
-							*messages,
-							{"role": "assistant", "content": content},
-							{
-								"role": "system",
-								"content": self._grounding_rewrite_instruction(error.details),
-							},
-						],
-					}
-					rewrite_decision = None
-					rewrite_turn = self._stream_model_turn(
-						retry_budget=retry_budget,
-						payload=rewrite_payload, request=request, trace_id=trace_id,
-						parent_span_id=agent_span_id, allow_tools=False, emit_output=False,
-					)
-					async for rewritten in self._controlled_events(rewrite_turn, request=request):
-						if rewritten["type"] == "model_decision_completed":
-							rewrite_decision = rewritten
-					if rewrite_decision is None or rewrite_decision["message"].get("tool_calls"):
-						raise AgentRuntimeError(
-							"AI_AGENT_OUTPUT_GROUNDING_FAILED",
-							"模型未能生成可验证的业务回答。",
-						)
-					content = str(rewrite_decision["message"].get("content") or "").strip()
-					total_usage = self._merge_usage(total_usage, rewrite_decision["usage"])
-					self._enforce_token_budget(total_usage)
-					model = rewrite_decision["model"]
-					steps.append(AgentStep(
-						step_no=len(steps) + 1, type="model", status="completed",
-						latency_ms=rewrite_decision["latency_ms"],
-					))
-					await self._record_span(
-						request=request, trace_id=trace_id, span_id=str(uuid.uuid4()),
-						parent_span_id=agent_span_id, name="agent.grounding_rewrite",
-						started_at=rewrite_started_at, completed_at=utc_now(),
-						input_data={"violations": error.details},
-						output_data={"status": "completed"},
-						metadata={"run_id": request.run_id, "model_step": step_no},
-					)
-					await self._persist_event(
-						request=request, event_id=f"runtime:grounding_rewrite:{step_no}",
-						step_type="grounding_rewrite",
-						data={"status": "completed", "violations": error.details},
-					)
-					if first_token_ms is None:
-						first_token_ms = rewrite_decision["latency_ms"]
-				try:
-					output_guardrail = await self._checked_guardrail(
-						request=request, trace_id=trace_id, parent_span_id=agent_span_id,
-						name="agent.output_guardrail",
-						checker=lambda: self._check_output(
-							content, tool_results=tool_results, company=request.company,
-						),
-						input_data={"has_tool_results": bool(tool_results)},
-					)
-				except AgentRuntimeError as error:
-					fallback = (
-						self._deterministic_tool_answer(tool_results)
-						if set(error.details) == {"tool_answer"} else None
-					)
+					yield {"type": "verifying"}
+					# A generic reply after distinct reads can be replaced without a fourth call.
+					# Never take this shortcut for a factual, scope or safety violation.
+					if set(error.details) == {"tool_answer"} and len({r.get("tool") for r in tool_results}) > 1:
+						fallback = self._deterministic_tool_answer(tool_results)
 					if not fallback:
-						await self._persist_guardrail_failure(request=request, phase="output", error=error)
-						raise
+						rewrite_started_at = utc_now()
+						rewrite_payload = {
+							**payload,
+							"messages": [
+								*messages,
+								{"role": "assistant", "content": content},
+								{
+									"role": "system",
+									"content": self._grounding_rewrite_instruction(error.details),
+								},
+							],
+						}
+						rewrite_decision = None
+						rewrite_turn = self._stream_model_turn(
+							retry_budget=retry_budget,
+							payload=rewrite_payload, request=request, trace_id=trace_id,
+							parent_span_id=agent_span_id, allow_tools=False, emit_output=False,
+						)
+						async for rewritten in self._controlled_events(rewrite_turn, request=request):
+							if rewritten["type"] == "model_decision_completed":
+								rewrite_decision = rewritten
+						if rewrite_decision is None or rewrite_decision["message"].get("tool_calls"):
+							raise AgentRuntimeError(
+								"AI_AGENT_OUTPUT_GROUNDING_FAILED",
+								"模型未能生成可验证的业务回答。",
+							)
+						content = str(rewrite_decision["message"].get("content") or "").strip()
+						total_usage = self._merge_usage(total_usage, rewrite_decision["usage"])
+						self._enforce_token_budget(total_usage)
+						model = rewrite_decision["model"]
+						steps.append(AgentStep(
+							step_no=len(steps) + 1, type="model", status="completed",
+							latency_ms=rewrite_decision["latency_ms"],
+						))
+						await self._record_span(
+							request=request, trace_id=trace_id, span_id=str(uuid.uuid4()),
+							parent_span_id=agent_span_id, name="agent.grounding_rewrite",
+							started_at=rewrite_started_at, completed_at=utc_now(),
+							input_data={"violations": error.details},
+							output_data={"status": "completed"},
+							metadata={"run_id": request.run_id, "model_step": step_no},
+						)
+						await self._persist_event(
+							request=request, event_id=f"runtime:grounding_rewrite:{step_no}",
+							step_type="grounding_rewrite",
+							data={"status": "completed", "violations": error.details},
+						)
+						if first_token_ms is None:
+							first_token_ms = rewrite_decision["latency_ms"]
+				if not fallback:
+					try:
+						output_guardrail = await self._checked_guardrail(
+							request=request, trace_id=trace_id, parent_span_id=agent_span_id,
+							name="agent.output_guardrail",
+							checker=lambda: self._check_output(
+								content, tool_results=tool_results, company=request.company,
+							),
+							input_data={"has_tool_results": bool(tool_results)},
+						)
+					except AgentRuntimeError as error:
+						fallback = (
+							self._deterministic_tool_answer(tool_results)
+							if set(error.details) == {"tool_answer"} else None
+						)
+						if not fallback:
+							await self._persist_guardrail_failure(request=request, phase="output", error=error)
+							raise
+				if fallback:
 					content = fallback
 					fallback_started_at = utc_now()
 					try:

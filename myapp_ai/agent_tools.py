@@ -11,7 +11,7 @@ TOOL_REGISTRY = {
 		"type": "function",
 		"function": {
 			"name": "search_products",
-			"description": "在当前用户与公司权限范围内查询商品。query_scope=matching默认按关键词与语义匹配：query填核心商品词，query_variants填明确线索，hypotheses保留未确认身份，attributes保存明确属性。只有用户明确浏览无身份/库存/价格/日期等筛选的在售商品目录时用catalog，query必须空，线索列表/字段空，match_mode=auto/search_fields=[]；按资料最近修改返回启用可销售主档，在售不代表库存非零或公司独占。图片不明确或匹配失败不得改catalog。模糊匹配须用户确认，不擅自选第一条；首次空结果可修正一次，第二次停止。",
+			"description": "在当前用户与公司权限范围内查询商品。按字面包含查询时用contains。仅查名称填item_name，明确要求查名称和昵称时search_fields填item_name和nickname。每次最多返回8条，用户要求全部时也不得超过8条。query_scope=matching默认按关键词与语义匹配：query填核心商品词，query_variants填明确线索，hypotheses保留未确认身份，attributes保存明确属性。只有用户明确浏览无身份/库存/价格/日期等筛选的在售商品目录时用catalog，query必须空，线索列表/字段空，match_mode=auto/search_fields=[]；按资料最近修改返回启用可销售主档，在售不代表库存非零或公司独占。图片不明确或匹配失败不得改catalog。模糊匹配须用户确认，不擅自选第一条；首次空结果可修正一次，第二次停止。",
 			"strict": True,
 			"parameters": {
 				"type": "object",
@@ -174,6 +174,21 @@ def _validate_schema(value, schema: dict, *, path: str) -> None:
 		for name, child in value.items():
 			if name in properties:
 				_validate_schema(child, properties[name], path=f"{path}.{name}")
+
+
+def validate_model_arguments(tool: str, arguments: dict) -> dict:
+	"""Only normalize unambiguous product fields on new calls, never persisted calls."""
+	if tool == "search_products":
+		arguments = arguments.copy()
+		fields = TOOL_REGISTRY[tool]["function"]["parameters"]["properties"]
+		attrs = arguments.get("attributes")
+		if isinstance(attrs, dict):
+			nullable = {k: None for k, v in fields["attributes"]["properties"].items() if "null" in v["type"]}
+			arguments["attributes"] = {**nullable, **attrs}
+		value = arguments.get("limit")
+		if isinstance(value, str) and re.fullmatch(r"[1-8]", value):
+			arguments["limit"] = int(value)
+	return validate_tool_arguments(tool, arguments)
 
 
 def validate_tool_arguments(tool: str, arguments: dict) -> dict:

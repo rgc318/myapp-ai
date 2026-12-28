@@ -176,6 +176,31 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 		self.assertIn("hypotheses", parameters["required"])
 		self.assertIn("attributes", parameters["required"])
 
+	def test_product_wire_repair_preserves_filters_and_rejects_unsafe_arguments(self):
+		def parse(**changes):
+			args = {"query": "莫", "match_mode": "contains", "search_fields": ["item_name", "nickname"],
+				"limit": "8", "attributes": {"brand": "明确品牌"}, **changes}
+			message = _tool_call_response("id", "search_products", args)["choices"][0]["message"]
+			return AgentEngine._parse_tool_calls(message, ["search_products"])[0]
+
+		call = parse()
+		args = call["arguments"]
+		self.assertEqual(args, json.loads(call["function"]["arguments"]))
+		self.assertEqual(args["search_fields"], ["item_name", "nickname"])
+		self.assertEqual(args["limit"], 8)
+		with self.assertRaises(AgentRuntimeError):
+			validate_tool_arguments("search_products", {**args, "limit": "8"})
+		self.assertEqual(args["attributes"]["brand"], "明确品牌")
+		self.assertIsNone(args["attributes"]["color"])
+		for invalid in (
+			{"limit": "9"}, {"limit": "08"}, {"limit": True}, {"limit": "1.5"},
+			{"attributes": {"company": "another"}}, {"attributes": None},
+			{"search_fields": ["private"]}, {"query_scope": "catalog"}, {"query": ""},
+			{"company": "another"}, {"raw_filter": "x"},
+		):
+			with self.subTest(invalid=invalid), self.assertRaises(AgentRuntimeError):
+				parse(**invalid)
+
 	def test_business_document_tool_rejects_empty_entity_scope(self):
 		with self.assertRaises(AgentRuntimeError) as raised:
 			validate_tool_arguments("query_business_documents", {
@@ -918,6 +943,13 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 					"last_step_no": len(self.runtime_events), "checkpoint": self.checkpoint_state,
 				}})
 			self.tool_requests.append(payload)
+			if payload["tool"] == "get_business_report":
+				return httpx.Response(200, json={"message": {
+					"call_id": payload["call_id"], "tool": payload["tool"], "status": "resolved",
+					"data": {"report_type": "sales"},
+					"model_context": {"tool": payload["tool"], "report": {"report_type": "sales"}},
+					"citations": [{"type": "business_report", "id": "REPORT-SALES", "label": "销售报表"}],
+				}})
 			return httpx.Response(200, json={"message": {
 				"call_id": payload["call_id"],
 				"tool": payload["tool"],
@@ -1024,6 +1056,50 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 		)
 		pending_arguments = decision_checkpoint["pending_tool_calls"][0]["arguments"]
 		self.assertEqual(pending_arguments, self.tool_requests[0]["arguments"])
+
+	async def _combined_answer(self, candidate, *rewrites):
+		settings = _settings()
+		runtime = AgentRuntime(
+			LiteLLMClient(settings, async_client=self.model_http, langfuse_client=AsyncMock()),
+			AgentToolClient(settings, async_client=self.tool_http),
+		)
+		self.model_responses = _multi_tool_replay()[:2] + [_final_response(x) for x in (candidate, *rewrites)]
+		request = AgentRequest(
+			messages=[ChatMessage(role="user", content="查询带莫字的商品并给出销售报表")],
+			user="user@example.com", company="Demo Company", run_id="AI-RUN-COMBINED",
+			capability_token="x" * 40, allowed_tools=["search_products", "get_business_report"],
+		)
+		return [event async for event in runtime.stream(request)]
+
+	async def test_two_reads_generic_reply_uses_checked_summary_without_fourth_call(self):
+		events = await self._combined_answer("请告诉我需要查询什么。")
+		self.assertEqual(len(self.model_requests), 3)
+		self.assertEqual(len(self.tool_requests), 2)
+		self.assertIn({"type": "verifying"}, events)
+		text = "".join(e["delta"] for e in events if e["type"] == "message_delta")
+		self.assertIn("迪莫", text)
+		self.assertIn("销售报表", text)
+		self.assertNotIn("请告诉我", text)
+		self.assertEqual(events[-1]["message"]["content"], text)
+		self.assertIn("deterministic_tool_answer", [e["step_type"] for e in self.runtime_events])
+		self.assertNotIn("grounding_rewrite", [e["step_type"] for e in self.runtime_events])
+
+	async def test_combined_summary_must_pass_fact_checks_before_streaming(self):
+		with patch.object(AgentEngine, "_deterministic_tool_answer", return_value="库存 999 件。"):
+			with self.assertRaises(AgentRuntimeError) as caught:
+				await self._combined_answer("请告诉我需要查询什么。")
+		self.assertEqual(caught.exception.code, "AI_AGENT_OUTPUT_GROUNDING_FAILED")
+		self.assertEqual(len(self.model_requests), 3)
+		self.assertNotIn("output_guardrail", [e["step_type"] for e in self.runtime_events if e.get("checkpoint")])
+
+	async def test_multi_tool_unsupported_quantity_still_rewrites_without_exposing_it(self):
+		events = await self._combined_answer("迪莫库存 999 件。", "找到商品迪莫，并完成销售报表查询。")
+		self.assertEqual(len(self.model_requests), 4)
+		self.assertEqual(self.model_requests[-1]["tool_choice"], "none")
+		self.assertEqual(len(self.tool_requests), 2)
+		types = [event["type"] for event in events]
+		self.assertLess(types.index("verifying"), types.index("message_delta"))
+		self.assertNotIn("999", "".join(e["delta"] for e in events if e["type"] == "message_delta"))
 
 	async def test_sync_and_stream_share_multi_tool_runtime_trajectory(self):
 		settings = _settings()

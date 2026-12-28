@@ -270,3 +270,9 @@ v5 订单命令的 `target.order_number/context_ref` 只定位原订单，`heade
 ## 2026-12-26 · 不完整响应
 
 AI_STREAM_INCOMPLETE 表示未收到可确认的完整模型响应。客户端应核对原会话，不能把已有片段当作已完成的回答或自动重发。Agent 的总时限与超时仍使用 AI_AGENT_DEADLINE_EXCEEDED。工具请求及审核需以已保存的业务状态为准。
+
+### R4.14 商品参数和多工具核验
+
+仅在解析新的模型调用时，search_products 将单字符 1 至 8 的 ASCII 数字字符串转为整数，补齐 attributes 对象内缺失的可空属性。仍以原 Schema 校验字段名、类型、枚举、范围和目录约束。历史检查点、工具授权和业务查询继续使用原校验。工具描述变化会改变工具清单摘要。
+
+多种只读工具已执行且唯一核验问题为 tool_answer 时，若能由现有结果生成摘要，直接校验摘要并记录 deterministic_tool_answer。数字、范围等事实问题仍走一次禁用工具的改写，未通过核验不得输出。进入核验修正阶段时，内部流可发送仅含 type=verifying 的事件。客户端不得把该事件作为正文或完成通知。测试见 tests/test_agent_runtime.py。
