@@ -1083,6 +1083,39 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 		)
 		return [event async for event in runtime.stream(request)]
 
+	def test_empty_retry_guidance_does_not_override_later_matches(self):
+		empty = {"tool": "search_products", "status": "not_found", "model_context": {"products": []}}
+		found = {"tool": "search_products", "status": "resolved", "model_context": {"products": [{"item_name": "茶"}]}}
+		self.assertIn("未找到匹配商品", AgentEngine._tool_answer_reminder([empty, empty])["content"])
+		self.assertEqual(AgentEngine._deterministic_tool_answer([empty, empty]), "未找到匹配商品。")
+		self.assertNotIn("未找到匹配商品", AgentEngine._tool_answer_reminder([empty, found])["content"])
+
+	async def test_terminal_turn_rejects_unrequested_tools_before_execution(self):
+		self.model_responses = _multi_tool_replay()[:2] + [_multi_tool_replay()[0]]
+		settings = _settings()
+		runtime = AgentRuntime(
+			LiteLLMClient(settings, async_client=self.model_http, langfuse_client=AsyncMock()),
+			AgentToolClient(settings, async_client=self.tool_http),
+		)
+		with self.assertRaises(AgentRuntimeError) as raised:
+			await runtime.run(AgentRequest(
+				messages=[ChatMessage(role="user", content="查询商品和销售报表")],
+				user="user@example.com", company="Demo Company", run_id="AI-RUN-LAST",
+				capability_token="x" * 40, allowed_tools=["search_products", "get_business_report"],
+			))
+		self.assertEqual(raised.exception.code, "AI_AGENT_TOOL_BUDGET_EXCEEDED")
+		self.assertEqual(len(self.tool_requests), 2)
+		self.assertNotIn("tools", self.model_requests[-1])
+		self.assertIn("tools", self.model_requests[1])
+
+	async def test_first_visible_output_includes_tool_and_checkpoint_time(self):
+		with patch("myapp_ai.agent_runtime.time") as clock:
+			clock.perf_counter.side_effect = lambda: 10 + len(self.tool_requests) + (
+				1 if (self.checkpoint_state or {}).get("stage") == "output_guardrail" else 0
+			)
+			events = await self._combined_answer("找到商品迪莫，并完成销售报表查询。")
+		self.assertEqual(events[-1]["first_token_ms"], 3000)
+
 	async def test_two_reads_generic_reply_uses_checked_summary_without_fourth_call(self):
 		events = await self._combined_answer("请告诉我需要查询什么。")
 		self.assertEqual(len(self.model_requests), 3)
@@ -1107,7 +1140,8 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 	async def test_multi_tool_unsupported_quantity_still_rewrites_without_exposing_it(self):
 		events = await self._combined_answer("迪莫库存 999 件。", "找到商品迪莫，并完成销售报表查询。")
 		self.assertEqual(len(self.model_requests), 4)
-		self.assertEqual(self.model_requests[-1]["tool_choice"], "none")
+		self.assertNotIn("tools", self.model_requests[-1])
+		self.assertNotIn("tool_choice", self.model_requests[-1])
 		self.assertEqual(len(self.tool_requests), 2)
 		types = [event["type"] for event in events]
 		self.assertLess(types.index("verifying"), types.index("message_delta"))
@@ -1150,8 +1184,8 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 			["search_products", "get_business_report"],
 		)
 		self.assertEqual(
-			[(request.get("stream", False), request["tool_choice"]) for request in self.model_requests],
-			[(False, "auto"), (True, "auto"), (True, "none")],
+			[(request.get("stream", False), request.get("tool_choice")) for request in self.model_requests],
+			[(False, "auto"), (True, "auto"), (True, None)],
 		)
 
 	async def test_image_checkpoint_requires_reauthorized_payload(self):
@@ -1717,7 +1751,8 @@ class TestAgentRuntime(IsolatedAsyncioTestCase):
 		self.assertEqual(deltas, ["找到商品迪莫（SKU-MO）。"])
 		self.assertEqual(completed["message"]["content"], deltas[0])
 		self.assertEqual(len(self.model_requests), 3)
-		self.assertEqual(self.model_requests[2]["tool_choice"], "none")
+		self.assertNotIn("tool_choice", self.model_requests[2])
+		self.assertNotIn("tools", self.model_requests[2])
 		self.assertIn(
 			"库存或业务数量",
 			self.model_requests[2]["messages"][-1]["content"],

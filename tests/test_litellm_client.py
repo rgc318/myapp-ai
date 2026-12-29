@@ -114,6 +114,10 @@ class TestLiteLLMClient(TestCase):
 	def test_order_generation_requires_containers_without_breaking_legacy_reads(self):
 		for model in (SalesOrderDraftCandidate, PurchaseOrderDraftCandidate):
 			props = _strict_response_schema(model)["properties"]
+			self.assertNotIn("order_number", props)
+			target = props["target"]["$ref"].split("/")[-1]
+			self.assertIn("order_number", _strict_response_schema(model)["$defs"][target]["required"])
+			self.assertEqual(model.model_validate({"order_number": "OLD-1"}).order_number, "OLD-1")
 			for field in ("target", "header_patch"):
 				self.assertIn("$ref", props[field])
 			self.assertEqual(props["line_changes"]["type"], "array")

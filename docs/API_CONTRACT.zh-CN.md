@@ -1,5 +1,11 @@
 # 内部 API 契约
 
+## 2026-12-29 Agent 回答与耗时
+
+工具预算用尽或仅修正回答时，保留工具历史和结果，省略 tools 与 tool_choice。若此时模型仍要求工具，拒绝执行。流式接收的正文在完整性检查、敏感内容检查、事实核验及输出检查点保存后发送，失败不记录残缺正文。first_token_ms 从本次 Agent 执行开始计至首次可发正文，包含工具和检查点等待，不含排队、加载恢复检查点及浏览器网络时间。已完成的正文重放记 0。旧值只覆盖末次模型耗时，不能直接比较。
+
+销售和采购生成 Schema 仅在 target.order_number 声明原单号，顶层旧字段仅兼容读取，缺省为 null。兼容 JSON 回退使用相同生成 Schema。
+
 ## 2026-12-29 草稿与证据
 
 订单生成契约 v6 要求 target 和 header_patch 为对象，line_changes 为数组，line_update_mode 为明确枚举。新增行的商品写入 patch.replacement_item_query。仅修改表头时明细为 []，没有指定的模式不补默认值。兼容读取仍允许旧草稿。订单 v6 与商品 v10 的纯文本输入不生成图片证据，图片字段仍须追溯 attachment_id，报价原文单独写入 patch.prices[].evidence。

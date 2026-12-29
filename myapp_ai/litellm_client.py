@@ -53,6 +53,9 @@ def _strict_response_schema(schema_class) -> dict:
 
 	# The reader also accepts older flat drafts. Generate only semantic commands.
 	if schema_class in (SalesOrderDraftCandidate, PurchaseOrderDraftCandidate):
+		# Only target.order_number identifies the order. The local reader still
+		# accepts old flat payloads and defaults their omitted fields to None.
+		del schema["properties"]["order_number"]
 		for field in ("target", "header_patch", "line_changes", "line_update_mode"):
 			options = schema["properties"][field]["anyOf"]
 			[required] = [option for option in options if option.get("type") != "null"]

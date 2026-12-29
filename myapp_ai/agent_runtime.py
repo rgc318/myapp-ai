@@ -23,7 +23,6 @@ from .langfuse_client import utc_now
 from .litellm_client import AgentRetryBudget, IncompleteStream, LiteLLMClient, StreamTermination
 from .schemas import AgentCheckpoint, AgentRequest, AgentResponse, AgentStep, ChatMessage, TokenUsage
 
-_OUTPUT_STREAM_GUARDRAIL_HOLDBACK_CHARS = 256
 logger = logging.getLogger(__name__)
 
 _AGENT_ENTITY_SLOT_TYPES = {
@@ -174,19 +173,6 @@ class AgentEngine:
 				with suppress(asyncio.CancelledError):
 					await task
 
-	async def _controlled_events(self, iterator, *, request: AgentRequest):
-		try:
-			while True:
-				try:
-					event = await self._await_controlled(anext(iterator), request=request)
-				except StopAsyncIteration:
-					break
-				yield event
-		finally:
-			aclose = getattr(iterator, "aclose", None)
-			if aclose:
-				await aclose()
-
 	def _enforce_token_budget(self, usage: TokenUsage) -> None:
 		if usage.total_tokens > self.settings.agent_max_total_tokens:
 			raise AgentRuntimeError(
@@ -211,6 +197,11 @@ class AgentEngine:
 				"商品结果数量只能明确写成返回结果数或匹配商品数；"
 				"工具没有库存字段时不得写成库存、现有数量或可用数量。"
 			)
+			if all(r.get("status") == "not_found" for r in tool_results if r.get("tool") == "search_products"):
+				instructions.append(
+					"商品查询目前没有匹配项。最终仍为空时明确说明“未找到匹配商品”，"
+					"可建议核对名称或编码。未找到不代表库存为零，也不能推断商品不存在。"
+				)
 		if len(tools) > 1:
 			instructions.append(
 				"分别回答已查询的各项，逐项说明有无结果。不同工具的数字、单位和筛选范围不可混用。"
@@ -283,7 +274,8 @@ class AgentEngine:
 				if status == "not_found":
 					if index < last_nonempty_product_result:
 						continue
-					summaries.append("未找到匹配商品。")
+					if "未找到匹配商品。" not in summaries:
+						summaries.append("未找到匹配商品。")
 					continue
 				if not products:
 					return None
@@ -487,25 +479,27 @@ class AgentEngine:
 
 	async def _stream_model_turn(
 		self, *, payload: dict, request: AgentRequest, trace_id: str, parent_span_id: str,
-		allow_tools: bool, retry_budget: AgentRetryBudget, emit_output: bool = True,
+		allow_tools: bool, retry_budget: AgentRetryBudget,
 	):
 		if not self.model_client.async_client:
 			raise RuntimeError("Shared LiteLLM AsyncClient is not configured")
 		generation_id = str(uuid.uuid4())
 		started_at = utc_now()
 		started = time.perf_counter()
-		first_token_ms = None
 		content_parts: list[str] = []
-		pending_output = ""
 		tool_call_parts: dict[int, dict] = {}
 		usage = TokenUsage()
 		model = self.settings.model
-		stream_payload = self.model_client._fit_payload_context({
+		stream_payload = {
 			**payload,
 			"stream": True,
 			"stream_options": {"include_usage": True},
-			"tool_choice": "auto" if allow_tools else "none",
-		})
+		}
+		if not allow_tools:
+			# Keep the conversation and verified tool messages, omit unused definitions.
+			stream_payload.pop("tools", None)
+			stream_payload.pop("tool_choice", None)
+		stream_payload = self.model_client._fit_payload_context(stream_payload)
 		_check_image_context(request, stream_payload)
 		try:
 			for attempt in range(1, self.settings.provider_max_attempts + 1):
@@ -545,6 +539,10 @@ class AgentEngine:
 						usage = self.model_client._usage(chunk["usage"])
 					choice = (chunk.get("choices") or [{}])[0]
 					delta_payload = choice.get("delta") or {}
+					if not allow_tools and delta_payload.get("tool_calls"):
+						raise AgentRuntimeError(
+							"AI_AGENT_TOOL_BUDGET_EXCEEDED", "本步仅允许基于已有结果回答。",
+						)
 					for fallback_index, raw_call in enumerate(delta_payload.get("tool_calls") or []):
 						if content_parts:
 							raise AgentRuntimeError(
@@ -572,25 +570,9 @@ class AgentEngine:
 								"模型在同一步中混合返回了工具调用和文本。",
 							)
 						content_parts.append(delta)
-						# Keep a bounded suffix until the complete output guardrail has
-						# enough look-ahead to detect secrets split across provider deltas.
-						# A delta must never be emitted before this scan succeeds.
-						check_agent_output("".join(content_parts))
-						pending_output += delta
-						if emit_output and len(pending_output) > _OUTPUT_STREAM_GUARDRAIL_HOLDBACK_CHARS:
-							safe_delta = pending_output[:-_OUTPUT_STREAM_GUARDRAIL_HOLDBACK_CHARS]
-							pending_output = pending_output[-_OUTPUT_STREAM_GUARDRAIL_HOLDBACK_CHARS:]
-							if safe_delta:
-								if first_token_ms is None:
-									first_token_ms = int((time.perf_counter() - started) * 1000)
-								yield {"type": "output_delta", "delta": safe_delta}
 				termination.verify(tools=bool(tool_call_parts))
 				if content_parts:
 					check_agent_output("".join(content_parts))
-				if emit_output and pending_output and not tool_call_parts:
-					if first_token_ms is None:
-						first_token_ms = int((time.perf_counter() - started) * 1000)
-					yield {"type": "output_delta", "delta": pending_output}
 			finally:
 				await stream_context.__aexit__(None, None, None)
 		except Exception as error:
@@ -608,7 +590,7 @@ class AgentEngine:
 			await self.model_client._arecord_generation(
 				request=request, trace_id=trace_id, generation_id=generation_id,
 				started_at=started_at, completed_at=utc_now(), model=model,
-				model_alias=self.settings.model, output="".join(content_parts), usage=usage,
+				model_alias=self.settings.model, output="", usage=usage,
 				error=type(error).__name__,
 			)
 			if isinstance(error, (IncompleteStream, httpx.ReadError, httpx.RemoteProtocolError, json.JSONDecodeError)):
@@ -638,13 +620,11 @@ class AgentEngine:
 			model_alias=self.settings.model,
 			output=content or json.dumps({"tool_calls": tool_calls}, ensure_ascii=False), usage=usage,
 		)
-		yield {
-			"type": "model_decision_completed",
+		return {
 			"message": message,
 			"usage": usage,
 			"model": model,
 			"latency_ms": int((time.perf_counter() - started) * 1000),
-			"first_token_ms": first_token_ms,
 		}
 
 	@staticmethod
@@ -969,6 +949,7 @@ class AgentEngine:
 	async def _stream(
 		self, request: AgentRequest, *, checkpoint: AgentCheckpoint | None, deadline: float,
 	):
+		run_started = time.perf_counter()
 		# One retry allowance across all model decisions and stream connections.
 		retry_budget = AgentRetryBudget(deadline=deadline)
 		payload, trace_id, request = self._initial_payload(request)
@@ -999,10 +980,6 @@ class AgentEngine:
 			tool_count = 0
 			start_model_step = 1
 			pending_calls = []
-		first_token_ms = None
-		output_guardrail = None
-		output_checkpoint_saved = False
-		final_next_model_step = start_model_step
 		yield {
 			"type": "run_started", "trace_id": trace_id, "model_alias": self.settings.model,
 			"resumed": bool(checkpoint),
@@ -1095,26 +1072,18 @@ class AgentEngine:
 			)
 			yield {"type": "model_started", "step_no": step_no}
 			decision_started_at = utc_now()
-			content_streamed = False
 			if tool_results:
 				streamed_turn = self._stream_model_turn(
 					retry_budget=retry_budget,
 					payload=payload, request=request, trace_id=trace_id,
 					parent_span_id=agent_span_id,
 					allow_tools=tool_count < self.settings.agent_max_tool_calls,
-					emit_output=False,
 				)
-				async for streamed in self._controlled_events(streamed_turn, request=request):
-					if streamed["type"] == "output_delta":
-						content_streamed = True
-						yield streamed
-						continue
-					message = streamed["message"]
-					usage = streamed["usage"]
-					model = streamed["model"]
-					latency_ms = streamed["latency_ms"]
-					if streamed["first_token_ms"] is not None:
-						first_token_ms = streamed["first_token_ms"]
+				streamed = await self._await_controlled(streamed_turn, request=request)
+				message = streamed["message"]
+				usage = streamed["usage"]
+				model = streamed["model"]
+				latency_ms = streamed["latency_ms"]
 			else:
 				message, usage, model, latency_ms = await self._model_call(
 					retry_budget=retry_budget,
@@ -1130,7 +1099,7 @@ class AgentEngine:
 				# Never replay untrusted arguments, schema violations or partial batches.
 				if not (
 					step_no == 1 and self.settings.agent_max_steps >= 3
-					and not tool_results and not content_streamed
+					and not tool_results
 					and len(message.get("tool_calls") or []) == 1
 					and error.code == "AI_AGENT_TOOL_ARGUMENTS_INVALID"
 					and isinstance(error.__cause__, json.JSONDecodeError)
@@ -1213,20 +1182,12 @@ class AgentEngine:
 								},
 							],
 						}
-						rewrite_decision = None
 						rewrite_turn = self._stream_model_turn(
 							retry_budget=retry_budget,
 							payload=rewrite_payload, request=request, trace_id=trace_id,
-							parent_span_id=agent_span_id, allow_tools=False, emit_output=False,
+							parent_span_id=agent_span_id, allow_tools=False,
 						)
-						async for rewritten in self._controlled_events(rewrite_turn, request=request):
-							if rewritten["type"] == "model_decision_completed":
-								rewrite_decision = rewritten
-						if rewrite_decision is None or rewrite_decision["message"].get("tool_calls"):
-							raise AgentRuntimeError(
-								"AI_AGENT_OUTPUT_GROUNDING_FAILED",
-								"模型未能生成可验证的业务回答。",
-							)
+						rewrite_decision = await self._await_controlled(rewrite_turn, request=request)
 						content = str(rewrite_decision["message"].get("content") or "").strip()
 						total_usage = self._merge_usage(total_usage, rewrite_decision["usage"])
 						self._enforce_token_budget(total_usage)
@@ -1248,8 +1209,6 @@ class AgentEngine:
 							step_type="grounding_rewrite",
 							data={"status": "completed", "violations": error.details},
 						)
-						if first_token_ms is None:
-							first_token_ms = rewrite_decision["latency_ms"]
 				if not fallback:
 					try:
 						output_guardrail = await self._checked_guardrail(
@@ -1318,11 +1277,8 @@ class AgentEngine:
 					step_type="output_guardrail", data={"status": output_guardrail.status},
 					checkpoint=output_checkpoint,
 				)
-				output_checkpoint_saved = True
-				if not content_streamed:
-					if first_token_ms is None:
-						first_token_ms = latency_ms
-					yield {"type": "output_delta", "delta": content}
+				first_token_ms = int((time.perf_counter() - run_started) * 1000)
+				yield {"type": "output_delta", "delta": content}
 				break
 			for index, call in enumerate(calls):
 				approval = await self._request_approval_if_needed(
@@ -1345,116 +1301,21 @@ class AgentEngine:
 						"citations": self._dedupe_citations(citations),
 					}
 					return
-				tool_count += 1
-				if tool_count > self.settings.agent_max_tool_calls:
+				if tool_count >= self.settings.agent_max_tool_calls:
 					raise AgentRuntimeError(
 						"AI_AGENT_TOOL_BUDGET_EXCEEDED", "Agent Run 已达到工具调用次数上限。",
 					)
 				yield {"type": "tool_started", "call_id": call["id"], "tool": call["function"]["name"], "arguments": call["arguments"]}
-				tool_started_at = utc_now()
-				started = time.perf_counter()
-				result = await self._await_controlled(
-					self.tool_client.execute(
-						run_id=str(request.run_id or ""), call_id=call["id"], tool=call["function"]["name"],
-						arguments=call["arguments"], capability_token=request.capability_token,
-					),
-					request=request,
-				)
-				result, tool_guardrail = sanitize_tool_result(result)
-				latency = int((time.perf_counter() - started) * 1000)
-				tool_guardrail_span_id = str(uuid.uuid4())
-				await self._record_span(
-					request=request, trace_id=trace_id, span_id=tool_guardrail_span_id,
-					parent_span_id=agent_span_id, name="agent.tool_guardrail",
-					started_at=tool_started_at, completed_at=utc_now(),
-					input_data={"call_id": call["id"], "tool": call["function"]["name"]},
-					output_data={
-						"status": tool_guardrail.status,
-						"sanitized_fields": tool_guardrail.sanitized_fields,
-					}, metadata={"run_id": request.run_id, "call_id": call["id"]},
-				)
-				await self._persist_event(
-					request=request, event_id=f"runtime:tool_guardrail:{call['id']}"[:140],
-					step_type="tool_guardrail", span_id=tool_guardrail_span_id,
-					data={
-						"call_id": call["id"], "tool": result.get("tool"),
-						"status": tool_guardrail.status,
-						"sanitized_fields": tool_guardrail.sanitized_fields,
-					},
-				)
-				steps.append(AgentStep(
-					step_no=len(steps) + 1, type="guardrail", status="completed",
-					call_id=call["id"], tool=result.get("tool"), guardrail_phase=tool_guardrail.phase,
-				))
-				await self._record_span(
-					request=request, trace_id=trace_id, span_id=str(uuid.uuid4()),
-					parent_span_id=agent_span_id, name=f"agent-tool:{result.get('tool')}",
-					started_at=tool_started_at, completed_at=utc_now(),
-					input_data={"call_id": call["id"], "tool": call["function"]["name"], "arguments": call["arguments"]},
-					output_data={"status": result.get("status"), "result_count": len(result.get("citations") or [])},
-					metadata={"call_id": call["id"], "tool": result.get("tool")},
-					error=(result.get("error") or {}).get("code"),
-				)
-				steps.append(AgentStep(
-					step_no=len(steps) + 1, type="tool", status="completed", call_id=call["id"],
-					tool=result.get("tool"), result_status=result.get("status"), latency_ms=latency,
-					error_code=(result.get("error") or {}).get("code"),
-				))
-				tool_calls_audit.append({"call_id": call["id"], "tool": result.get("tool"), "arguments": call["arguments"], "status": result.get("status"), "result_count": len(result.get("citations") or [])})
-				tool_results.append(result)
-				citations.extend(result.get("citations") or [])
-				messages.append(self._tool_message(result))
-				tool_checkpoint = self._build_checkpoint(
-					request=request, stage="tool_completed", next_model_step=step_no + 1,
-					messages=messages, steps=steps, tool_count=tool_count,
-					tool_calls=tool_calls_audit, pending_tool_calls=calls[index + 1:],
-					tool_results=tool_results, citations=citations, usage=total_usage,
+				tool_count, result, _latency = await self._execute_tool_call(
+					request=request, call=call, model_step=step_no, remaining_calls=calls[index + 1:],
+					messages=messages, steps=steps, tool_count=tool_count, tool_calls_audit=tool_calls_audit,
+					tool_results=tool_results, citations=citations, total_usage=total_usage,
 					model=model, trace_id=trace_id, agent_span_id=agent_span_id,
-				)
-				await self._persist_event(
-					request=request,
-					event_id=self._event_id("checkpoint", steps, call_id=call["id"]),
-					step_type="checkpoint", data={
-						"stage": "tool_completed", "model_step": step_no,
-						"call_id": call["id"], "tool": result.get("tool"),
-						"remaining_tool_calls": len(calls[index + 1:]),
-					}, checkpoint=tool_checkpoint,
 				)
 				yield {"type": "tool_completed", "call_id": call["id"], "tool": result.get("tool"), "status": result.get("status"), "result_count": len(result.get("citations") or [])}
 		else:
 			raise AgentRuntimeError(
 				"AI_AGENT_STEP_BUDGET_EXCEEDED", "Agent Run 已达到模型步骤上限，仍未形成最终回答。",
-			)
-
-		if not output_checkpoint_saved:
-			if output_guardrail is None:
-				try:
-					output_guardrail = await self._checked_guardrail(
-						request=request, trace_id=trace_id, parent_span_id=agent_span_id,
-						name="agent.output_guardrail",
-						checker=lambda: self._check_output(
-							content, tool_results=tool_results, company=request.company,
-						),
-						input_data={"has_tool_results": bool(tool_results)},
-					)
-				except AgentRuntimeError as error:
-					await self._persist_guardrail_failure(request=request, phase="output", error=error)
-					raise
-			steps.append(AgentStep(
-				step_no=len(steps) + 1, type="guardrail", status="completed",
-				guardrail_phase=output_guardrail.phase,
-			))
-			output_checkpoint = self._build_checkpoint(
-				request=request, stage="output_guardrail", next_model_step=final_next_model_step,
-				messages=messages, steps=steps, tool_count=tool_count,
-				tool_calls=tool_calls_audit, pending_tool_calls=[], tool_results=tool_results,
-				citations=citations, usage=total_usage, model=model, trace_id=trace_id,
-				agent_span_id=agent_span_id, final_content=content,
-			)
-			await self._persist_event(
-				request=request, event_id=self._event_id("output_guardrail", steps),
-				step_type="output_guardrail", data={"status": output_guardrail.status},
-				checkpoint=output_checkpoint,
 			)
 
 		for warning in self.model_client._warnings(request):
