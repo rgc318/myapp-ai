@@ -247,7 +247,7 @@ Agent Runtime 不再通过“带某字”“包含某字符”等正则覆盖模
 
 销售订单草稿接口优先请求严格 `json_schema`。模型供应商不支持时允许降级为 JSON-only，但响应仍必须通过同一 Pydantic Schema；Orchestrator 只返回候选字段，不解析或写入 ERP 主数据。
 
-商品创建/完善草稿使用 `product-setup-draft-v10`，采用 `operation + target + patch + evidence`。`target` 只描述要修改的旧商品，`patch` 只保存新值；新规格、新名称和新品牌不得参与旧商品搜索。新商品编码只写 `patch.new_item_code`，明确清空字段使用 `patch.clear_fields`。价格、库存和执行前漂移仍由 Frappe 读取和校验。
+商品创建/完善草稿使用 `product-setup-draft-v11`，采用 `operation + target + patch + evidence`。`target` 只描述要修改的旧商品，`patch` 只保存新值；新规格、新名称和新品牌不得参与旧商品搜索。新商品编码只写 `patch.new_item_code`，明确清空字段使用 `patch.clear_fields`。价格、库存和执行前漂移仍由 Frappe 读取和校验。
 
 销售和采购订单草稿分别使用 `sales-order-draft-v6`、`purchase-order-draft-v6`，采用 `target + header_patch + line_update_mode + line_changes`。局部修改默认按稳定行 ID 或唯一原商品行合并，未提及行保留；只有用户明确要求整单替换时才允许 `replace_all`，且新建/整单替换只能输出 add 行。`header_patch.clear_fields` 表达备注或供应商参考号的明确清空；商品或单位改变时由 Backend 重新解析计价基础。旧 v4 平铺字段仅用于滚动读取兼容。
 

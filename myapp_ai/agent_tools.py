@@ -6,7 +6,7 @@ from .agent_guardrails import AgentRuntimeError
 
 TOOL_REGISTRY = {
 	"search_products": {
-		"version": "v5",
+		"version": "v6",
 		"approval": {"required": False, "risk_level": "L1_READ_ONLY"},
 		"type": "function",
 		"function": {
@@ -16,7 +16,7 @@ TOOL_REGISTRY = {
 			"parameters": {
 				"type": "object",
 				"properties": {
-					"query": {"type": "string", "maxLength": 500, "description": "matching填核心商品召回词，两种目录查询必须空字符串。"},
+					"query": {"type": "string", "maxLength": 500, "description": "matching只填可检索的核心商品名。描述性查询拆出颜色、规格、包装放入 attributes，通用品类词和外观线索放入 query_variants，猜测品牌放 hypotheses。例如“蓝色包装的柠檬茶饮料”用“柠檬茶”，不能把整段描述或猜测品牌塞入 query。用户明确要求字面包含时保持原词。两种目录查询必须空字符串。"},
 					"query_scope": {"type": "string", "enum": ["matching", "catalog", "catalog_created"]},
 					"query_variants": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 140}, "maxItems": 8},
 					"hypotheses": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 140}, "maxItems": 5},

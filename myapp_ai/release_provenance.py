@@ -5,12 +5,13 @@ import json
 import re
 
 from .agent_tools import TOOL_REGISTRY
-from .prompts import PROMPT_REGISTRY
+from .prompts import DRAFT_REVISION_PROMPT, PROMPT_REGISTRY
 from .schemas import (
 	AgentRequest,
 	AgentResponse,
 	ChatRequest,
 	ChatResponse,
+	DraftRevisionResponse,
 	IntentParseResponse,
 	InventoryAdjustmentDraftResponse,
 	ProductSetupDraftResponse,
@@ -35,6 +36,9 @@ def prompt_manifest() -> dict:
 			"sha256": hashlib.sha256(spec.text.encode("utf-8")).hexdigest(),
 		}
 		for scenario, spec in sorted(PROMPT_REGISTRY.items())
+	}
+	prompts["draft_revision"] = {
+		"version": "draft-revision-v1", "sha256": hashlib.sha256(DRAFT_REVISION_PROMPT.encode("utf-8")).hexdigest(),
 	}
 	return {
 		"schema_version": "myapp-ai-prompt-manifest-v1",
@@ -67,6 +71,10 @@ def schema_manifest() -> dict:
 		"agent-runtime-v1": {
 			"request": AgentRequest.model_json_schema(),
 			"response": AgentResponse.model_json_schema(),
+		},
+		"draft-revision-v1": {
+			"request": ChatRequest.model_json_schema(),
+			"response": DraftRevisionResponse.model_json_schema(),
 		},
 		"chat-v1": {
 			"request": ChatRequest.model_json_schema(),

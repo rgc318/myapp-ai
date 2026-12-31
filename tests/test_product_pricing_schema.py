@@ -23,7 +23,7 @@ class TestProductPricingSchema(TestCase):
 				ProductSetupPatchCandidate.model_validate({"prices": [row]})
 
 	def test_prompt_contract_and_unsupported_conditions(self):
-		self.assertEqual(PROMPT_REGISTRY["product_setup_draft"].version, "product-setup-draft-v10")
+		self.assertEqual(PROMPT_REGISTRY["product_setup_draft"].version, "product-setup-draft-v11")
 		self.assertIn("pricing_unresolved", PROMPT_REGISTRY["product_setup_draft"].text)
 		self.assertEqual(ProductSetupPatchCandidate(pricing_unresolved=["数量阶梯价格待处理"]).pricing_unresolved, ["数量阶梯价格待处理"])
 
@@ -31,3 +31,11 @@ class TestProductPricingSchema(TestCase):
 		patch = ProductSetupPatchCandidate(nickname="红盖", clear_fields=["nickname"])
 		self.assertEqual(patch.nickname, "红盖")
 		self.assertEqual(patch.clear_fields, ["nickname"])
+
+	def test_opening_cost_is_independent_and_explicit(self):
+		self.assertIsNone(ProductSetupPatchCandidate(standard_buying_rate=48).opening_valuation_rate)
+		for rate in (0, 37.25):
+			self.assertEqual(ProductSetupPatchCandidate(opening_valuation_rate=rate).opening_valuation_rate, rate)
+		for invalid in (-1, False, float("inf")):
+			with self.assertRaises(ValidationError):
+				ProductSetupPatchCandidate(opening_valuation_rate=invalid)

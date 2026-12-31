@@ -134,6 +134,7 @@ class QueryContextOperations(BaseModel):
 
 
 class IntentParseCandidate(BaseModel):
+	catalog_presentation: Literal["answer", "list", "previous_list"] = "answer"
 	model_config = ConfigDict(extra="forbid")
 	action_contract: IntentActionContract | None = None
 	query_context_operations: QueryContextOperations | None = None
@@ -163,6 +164,11 @@ class IntentParseCandidate(BaseModel):
 	sort: Literal["latest", "oldest", "amount_desc", "amount_asc"]
 	min_amount: float | None = Field(ge=0, le=1000000000000000)
 	limit: int = Field(ge=1, le=20)
+	fact_projection: Literal["order_totals", "created_bounds", "full_answer"] | None = Field(
+		default=None,
+		description="明确选择回答方式。同一期间只问销售额与采购额各多少用 order_totals；"
+		"仅比较上批商品最早和最晚创建时间用 created_bounds；其他任务用 full_answer。",
+	)
 
 
 class FeedbackRequest(BaseModel):
@@ -359,6 +365,7 @@ class ProductSetupPatchCandidate(BaseModel):
 	uom_relations: list[ProductSetupUomRelation] | None = Field(default=None, max_length=20)
 	pricing_unresolved: list[str] = Field(default_factory=list, max_length=10)
 	warehouse_query: str | None = Field(default=None, max_length=140)
+	opening_valuation_rate: float | None = Field(default=None, strict=True, ge=0, le=1000000000, allow_inf_nan=False)
 	opening_qty: float | None = Field(default=None, ge=0, le=1000000000)
 	opening_uom: str | None = Field(default=None, max_length=140)
 	standard_selling_rate: float | None = Field(default=None, ge=0)
@@ -453,8 +460,7 @@ class InventoryAdjustmentDraftResponse(RuntimeResponseMetadata):
 	cost_currency: str | None = None
 
 
-class ProductSetupDraftResponse(RuntimeResponseMetadata):
-	draft: ProductSetupDraftCandidate
+class StructuredDraftResponse(RuntimeResponseMetadata):
 	model: str
 	model_alias: str
 	trace_id: str
@@ -465,6 +471,30 @@ class ProductSetupDraftResponse(RuntimeResponseMetadata):
 	fallback_reason: str | None = None
 	estimated_cost: float = 0
 	cost_currency: str | None = None
+
+
+class ProductSetupDraftResponse(StructuredDraftResponse):
+	draft: ProductSetupDraftCandidate
+
+
+class DraftFieldChange(BaseModel):
+	model_config = ConfigDict(extra="forbid")
+
+	field: str = Field(min_length=1, max_length=50)
+	row: int | None = Field(strict=True, ge=1, le=1000)
+	value: str = Field(min_length=1, max_length=1000)
+
+
+class DraftRevision(BaseModel):
+	model_config = ConfigDict(extra="forbid")
+
+	changes: list[DraftFieldChange] = Field(max_length=12)
+	clarification: str | None = Field(max_length=240)
+
+
+class DraftRevisionResponse(StructuredDraftResponse):
+	draft: DraftRevision
+	revision_contract: Literal["draft-revision-v1"] = "draft-revision-v1"
 
 
 class ChatResponse(RuntimeResponseMetadata):

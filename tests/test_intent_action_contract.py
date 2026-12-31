@@ -37,6 +37,9 @@ class TestIntentActionContract(TestCase):
 
 	def test_prompt_declares_action_and_reset_semantics(self):
 		prompt = get_prompt_spec("intent_parse")
-		self.assertEqual(prompt.version, "erp-intent-v10")
+		self.assertEqual(prompt.version, "erp-intent-v15")
 		self.assertIn("不能为了适配场景把动作改写", prompt.text)
 		self.assertIn("query_context_operations", prompt.text)
+		self.assertIn("准备新增商品A的草稿，不要正式执行", prompt.text)
+		self.assertIn("禁止生成草稿", prompt.text)
+		self.assertIn("catalog_presentation 默认 answer", prompt.text)

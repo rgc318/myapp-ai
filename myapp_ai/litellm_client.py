@@ -15,12 +15,14 @@ import httpx
 from .agent_guardrails import sanitize_tool_result
 from .config import Settings
 from .langfuse_client import LangfuseClient, utc_now
-from .prompts import get_prompt_spec, with_effective_prompt
+from .prompts import DRAFT_REVISION_PROMPT, get_prompt_spec, with_effective_prompt
 from .schemas import (
 	AgentRequest,
 	ChatMessage,
 	ChatRequest,
 	ChatResponse,
+	DraftRevision,
+	DraftRevisionResponse,
 	IntentParseCandidate,
 	IntentParseResponse,
 	InventoryAdjustmentDraftCandidate,
@@ -50,6 +52,16 @@ def _strict_response_schema(schema_class) -> dict:
 		elif isinstance(node, list):
 			for value in node:
 				normalize(value)
+
+	# Require an explicit decision about query resets. Never fill in a
+	# missing decision after inference. Legacy readers still accept null.
+	if schema_class is IntentParseCandidate:
+		options = schema["properties"]["query_context_operations"]["anyOf"]
+		[operations] = [option for option in options if "$ref" in option]
+		schema["properties"]["query_context_operations"] = operations
+		projection = schema["properties"]["fact_projection"]
+		[choices] = [option for option in projection["anyOf"] if option.get("type") == "string"]
+		schema["properties"]["fact_projection"] = {**choices, "description": projection["description"]}
 
 	# The reader also accepts older flat drafts. Generate only semantic commands.
 	if schema_class in (SalesOrderDraftCandidate, PurchaseOrderDraftCandidate):
@@ -545,7 +557,7 @@ class LiteLLMClient:
 
 	def _build_structured(
 		self, request: ChatRequest, *, scenario: str, schema_class, response_class,
-		max_completion_tokens: int, warning: str,
+		max_completion_tokens: int, warning: str, system_prompt: str | None = None,
 	):
 		request = with_effective_prompt(request, scenario=scenario)
 		payload, trace_id, request = self._build_payload(request)
@@ -1066,10 +1078,12 @@ class LiteLLMClient:
 
 	async def _abuild_structured(
 		self, request: ChatRequest, *, scenario: str, schema_class, response_class,
-		max_completion_tokens: int, warning: str,
+		max_completion_tokens: int, warning: str, system_prompt: str | None = None,
 	):
 		request = with_effective_prompt(request, scenario=scenario)
 		payload, trace_id, request = self._build_payload(request)
+		if system_prompt:
+			payload["messages"][0]["content"] = system_prompt
 		generation_id = str(uuid.uuid4())
 		started_at = utc_now()
 		payload["max_completion_tokens"] = max_completion_tokens
@@ -1114,6 +1128,14 @@ class LiteLLMClient:
 			**({"intent": draft} if scenario == "intent_parse" else {"draft": draft}),
 			model=model, model_alias=self.settings.model,
 			trace_id=trace_id, usage=usage, warnings=[warning],
+		)
+
+	async def apropose_draft_revision(self, request: ChatRequest) -> DraftRevisionResponse:
+		scope = json.dumps(request.context or {}, ensure_ascii=False)
+		return await self._abuild_structured(
+			request, scenario=request.scenario, schema_class=DraftRevision, response_class=DraftRevisionResponse,
+			max_completion_tokens=900, warning="仅提供修改建议，尚未保存或执行。",
+			system_prompt=DRAFT_REVISION_PROMPT + request.scenario + " " + scope,
 		)
 
 	async def abuild_sales_order_draft(self, request: ChatRequest) -> SalesOrderDraftResponse:

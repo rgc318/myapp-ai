@@ -16,6 +16,7 @@ AI_RUNTIME_CAPABILITIES = (
 )
 
 AI_RUNTIME_SCHEMA_FAMILIES = {
+	"draft_revision": ("draft-revision-v1",),
 	"agent": ("agent-runtime-v1",),
 	"chat": ("chat-v1",),
 	"intent_parse": ("intent-parse-v1",),

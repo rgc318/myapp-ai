@@ -2,6 +2,7 @@ import asyncio
 import hmac
 import json
 import time
+import uuid
 from dataclasses import replace
 from functools import lru_cache
 
@@ -14,6 +15,7 @@ from .agent_guardrails import AgentRuntimeError
 from .agent_runtime import AgentRuntime
 from .agent_tool_client import AgentToolClient
 from .config import Settings, get_settings
+from .fact_projection import projected_answer
 from .governance import check_model_availability, discover_models, validate_policy, validate_vector_release
 from .http_clients import RuntimeHttpClients, app_lifespan, get_runtime_http_clients
 from .langfuse_client import LangfuseClient
@@ -31,8 +33,10 @@ from .runtime_guard import RuntimeControlUnavailable, RuntimeGuard, RuntimeLimit
 from .schemas import (
 	AgentRequest,
 	AgentResponse,
+	ChatMessage,
 	ChatRequest,
 	ChatResponse,
+	DraftRevisionResponse,
 	FeedbackRequest,
 	GovernancePolicyValidationRequest,
 	IntentParseResponse,
@@ -48,6 +52,7 @@ from .schemas import (
 	ProductVectorUpsertRequest,
 	PurchaseOrderDraftResponse,
 	SalesOrderDraftResponse,
+	TokenUsage,
 )
 from .vector_client import ProductVectorClient
 
@@ -382,6 +387,50 @@ async def _resolve_governed_policy(
 	return policy
 
 
+def _catalog_text(request: ChatRequest) -> str | None:
+	context = request.context or {}
+	if (
+		request.scenario != "product_search" or isinstance(request, AgentRequest)
+		or request.model_alias or request.attachments or len(request.messages) != 1
+		or request.messages[0].role != "user" or not request.company
+		or context.get("catalog_presentation") != "list"
+		or context.get("tool") != "search_products" or context.get("company") != request.company
+		or not request.locale.lower().startswith("zh")
+	):
+		return None
+	resolution = context.get("query_resolution")
+	rows = context.get("products")
+	if (
+		not isinstance(resolution, dict) or resolution.get("status") != "resolved"
+		or resolution.get("scope") not in ("catalog", "catalog_created")
+		or not isinstance(rows, list) or not 2 <= len(rows) <= 10
+	):
+		return None
+	created = resolution["scope"] == "catalog_created"
+	key = "created_at" if created else "modified_at"
+	if not all(isinstance(row, dict) and row.get("item_code") and row.get(key) for row in rows):
+		return None
+	order = "创建" if created else "修改"
+	return f"按{order}时间从新到旧，查到 {len(rows)} 个你有权查看的在售商品。商品资料可跨公司共享。"
+
+
+def _verified_summary(request: ChatRequest, settings: Settings, policy: ResolvedPolicy) -> ChatResponse | None:
+	"""Summarize verified ERP citations without claiming a provider generation."""
+	content = projected_answer(request)
+	alias = "erp-facts-v1" if content else "erp-catalog-list-v1"
+	if not content:
+		content = _catalog_text(request)
+	if not content:
+		return None
+	return ChatResponse(
+		message=ChatMessage(role="assistant", content=content),
+		model=alias, model_alias=alias,
+		trace_id=uuid.uuid4().hex, usage=TokenUsage(),
+		policy_code=policy.policy_code, policy_version=policy.policy_version,
+		**runtime_response_metadata(request=request, runtime_revision=settings.runtime_revision, release_id=settings.release_id),
+	)
+
+
 async def _execute_governed(
 	settings: Settings, request: ChatRequest, operation, *,
 	clients: RuntimeHttpClients, semaphore: asyncio.Semaphore,
@@ -407,6 +456,9 @@ async def _execute_governed(
 	except RuntimeControlUnavailable as error:
 		raise HTTPException(status_code=503, detail={"code": "AI_RUNTIME_GOVERNANCE_UNAVAILABLE", "message": str(error)}) from error
 
+	if not require_tools and (summary := _verified_summary(request, settings, policy)):
+		await _thread_call(guard.release, lease, actual_usage=summary.usage.model_dump(), success=False)
+		return summary
 	await _acquire_local_slot(semaphore, guard, lease)
 	try:
 		while True:
@@ -1014,6 +1066,30 @@ async def inventory_adjustment_draft(
 
 
 @app.post(
+	"/internal/v1/drafts/revision", response_model=DraftRevisionResponse,
+	dependencies=[Depends(require_service_token)],
+)
+async def propose_draft_revision(
+	request: ChatRequest, settings: Settings = Depends(get_settings),
+	clients: RuntimeHttpClients = Depends(get_runtime_http_clients),
+):
+	if request.scenario not in {"sales_order_draft", "purchase_order_draft", "inventory_adjustment_draft", "product_setup_draft"}:
+		raise HTTPException(status_code=422, detail="Expected a draft scenario")
+	if len(request.messages) != 1 or request.messages[0].role != "user" or request.image_attachments():
+		raise HTTPException(status_code=422, detail="Expected one text instruction")
+	request = _validated_prompt_request(request, scenario=request.scenario, schema_family="draft_revision")
+	try:
+		return await _execute_governed(
+			settings, request, lambda client, effective: client.apropose_draft_revision(effective),
+			clients=clients, semaphore=clients.structured_semaphore,
+		)
+	except ModelProviderRejected as error:
+		raise HTTPException(status_code=502, detail=_provider_error_detail(error)) from error
+	except (httpx.HTTPError, RuntimeError, ValueError) as error:
+		raise HTTPException(status_code=503, detail="AI draft revision unavailable") from error
+
+
+@app.post(
 	"/internal/v1/drafts/product-setup",
 	response_model=ProductSetupDraftResponse,
 	dependencies=[Depends(require_service_token)],
@@ -1327,6 +1403,14 @@ async def stream_chat(
 		raise _limit_exception(error) from error
 	except RuntimeControlUnavailable as error:
 		raise HTTPException(status_code=503, detail={"code": "AI_RUNTIME_GOVERNANCE_UNAVAILABLE", "message": str(error)}) from error
+	if summary := _verified_summary(request, settings, policy):
+		await _thread_call(guard.release, lease, actual_usage=summary.usage.model_dump(), success=False)
+		# No provider dispatch or synthetic model_started event.
+		event = {"type": "completed", **summary.model_dump()}
+		return StreamingResponse(
+			iter([f"data: {json.dumps(event, ensure_ascii=False)}\n\n"]),
+			media_type="text/event-stream", headers={"Cache-Control": "no-store"},
+		)
 	await _acquire_local_slot(clients.chat_semaphore, guard, lease)
 	runtime_metadata = runtime_response_metadata(
 		request=request,

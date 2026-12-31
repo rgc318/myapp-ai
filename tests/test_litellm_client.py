@@ -126,6 +126,17 @@ class TestLiteLLMClient(TestCase):
 			self.assertIn("anyOf", model.model_json_schema()["properties"]["target"])
 
 
+	def test_generate_explicit_context_operations_without_rewriting_old_responses(self):
+		key = "query_context_operations"
+		strict = _strict_response_schema(IntentParseCandidate)
+		self.assertIn(key, strict["required"])
+		self.assertIn("fact_projection", strict["required"])
+		self.assertEqual(strict["properties"]["fact_projection"]["enum"], ["order_totals", "created_bounds", "full_answer"])
+		self.assertNotIn("anyOf", strict["properties"]["fact_projection"])
+		self.assertEqual(strict["properties"][key], {"$ref": "#/$defs/QueryContextOperations"})
+		self.assertIn("anyOf", IntentParseCandidate.model_json_schema()["properties"][key])
+		self.assertEqual(set(strict["$defs"]["QueryContextOperations"]["required"]), {"reset", "clear_fields"})
+
 	def test_all_structured_response_schemas_are_openai_strict(self):
 		def assert_object_nodes_are_strict(node):
 			if isinstance(node, dict):
@@ -398,7 +409,7 @@ class TestLiteLLMClient(TestCase):
 			messages=[ChatMessage(role="user", content="你好")],
 			user="test@example.com",
 			context={"products": [{"item_code": "ITEM-001", "item_name": "测试商品"}]},
-			prompt_version="erp-readonly-v11",
+			prompt_version="erp-readonly-v12",
 		)
 
 		langfuse = FakeLangfuseClient()
@@ -413,7 +424,7 @@ class TestLiteLLMClient(TestCase):
 		self.assertRegex(captured["user"], r"^myapp-[0-9a-f]{64}$")
 		self.assertNotIn("test@example.com", json.dumps(captured, ensure_ascii=False))
 		self.assertIn("ITEM-001", captured["messages"][0]["content"])
-		self.assertIn("erp-readonly-v11", captured["messages"][0]["content"])
+		self.assertIn("erp-readonly-v12", captured["messages"][0]["content"])
 		self.assertIn("不要逐条复述记录", captured["messages"][0]["content"])
 		self.assertIn("不得声称“结果正常”", captured["messages"][0]["content"])
 		self.assertEqual(result.message.content, "你好")
@@ -421,7 +432,7 @@ class TestLiteLLMClient(TestCase):
 		self.assertEqual(len(result.warnings), 1)
 		self.assertEqual(len(langfuse.generations), 1)
 		self.assertEqual(langfuse.generations[0]["output"], "你好")
-		self.assertEqual(langfuse.generations[0]["request"].prompt_version, "erp-readonly-v11")
+		self.assertEqual(langfuse.generations[0]["request"].prompt_version, "erp-readonly-v12")
 
 	def test_sales_draft_falls_back_from_rejected_json_schema_and_keeps_prompt_version(self):
 		captured = []
@@ -541,6 +552,24 @@ class TestAsyncLiteLLMClient(IsolatedAsyncioTestCase):
 			model=model, reasoning_effort="none", service_token="service-token",
 			timeout_seconds=10, max_messages=20, max_message_chars=8000,
 		)
+
+	async def test_draft_revision_uses_scoped_instruction_without_full_generation_prompt(self):
+		client = LiteLLMClient(self._settings(), langfuse_client=FakeAsyncLangfuseClient())
+		request = ChatRequest(messages=[ChatMessage(role="user", content="第二行数量改成12")],
+			user="alice", company="PrivateCo", scenario="sales_order_draft",
+			context={"line_fields": ["qty"], "row_count": 2})
+		body = {"choices": [{"message": {"content": json.dumps({
+			"changes": [{"field": "qty", "row": 2, "value": "12"}], "clarification": None,
+		})}}]}
+		with patch.object(client, "_apost_chat", new=AsyncMock(return_value=body)) as post:
+			response = await client.apropose_draft_revision(request)
+		self.assertEqual(response.draft.changes[0].row, 2)
+		self.assertEqual(response.revision_contract, "draft-revision-v1")
+		payload = post.call_args.args[0]
+		self.assertIn("draft-revision-v1", payload["messages"][0]["content"])
+		self.assertNotIn("PrivateCo", str(payload))
+		self.assertEqual(len(payload["messages"]), 2)
+		self.assertNotIn("tools", payload)
 
 	def test_read_context_filters_instructions_before_building_model_messages(self):
 		for scenario in ("general", "product_search", "order_query", "report_summary"):
@@ -834,7 +863,7 @@ class TestAsyncLiteLLMClient(IsolatedAsyncioTestCase):
 			set(captured["response_format"]["json_schema"]["schema"]["required"]),
 			set(captured["response_format"]["json_schema"]["schema"]["properties"]),
 		)
-		self.assertIn("product-setup-draft-v10", captured["messages"][0]["content"])
+		self.assertIn("product-setup-draft-v11", captured["messages"][0]["content"])
 		self.assertEqual(result.draft.patch.item_name, "传承结晶")
 		self.assertEqual(result.draft.patch.opening_qty, 1000)
 		self.assertEqual(result.draft.patch.standard_selling_rate, 9999)

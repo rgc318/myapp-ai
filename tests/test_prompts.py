@@ -19,7 +19,7 @@ class TestPromptRegistry(TestCase):
 		}
 		self.assertEqual(set(PROMPT_REGISTRY), expected)
 		self.assertEqual(set(prompt_versions()), expected)
-		self.assertEqual(PROMPT_REGISTRY["intent_parse"].version, "erp-intent-v10")
+		self.assertEqual(PROMPT_REGISTRY["intent_parse"].version, "erp-intent-v15")
 		self.assertIn("conversation_state", PROMPT_REGISTRY["intent_parse"].text)
 		self.assertIn("当前消息优先级最高", PROMPT_REGISTRY["intent_parse"].text)
 		self.assertIn("不能把“这个商品", PROMPT_REGISTRY["intent_parse"].text)
@@ -40,15 +40,33 @@ class TestPromptRegistry(TestCase):
 		self.assertIn("字段缺失说明不是备注", PROMPT_REGISTRY["purchase_order_draft"].text)
 		self.assertIn("header_patch.clear_fields", PROMPT_REGISTRY["purchase_order_draft"].text)
 		self.assertIn("每一行都必须使用 add", PROMPT_REGISTRY["purchase_order_draft"].text)
-		self.assertEqual(PROMPT_REGISTRY["product_setup_draft"].version, "product-setup-draft-v10")
+		self.assertEqual(PROMPT_REGISTRY["product_setup_draft"].version, "product-setup-draft-v11")
 		self.assertIn("patch.nickname", PROMPT_REGISTRY["product_setup_draft"].text)
 		self.assertIn("target 只描述", PROMPT_REGISTRY["product_setup_draft"].text)
 		self.assertIn("禁止用新规格", PROMPT_REGISTRY["product_setup_draft"].text)
-		self.assertEqual(PROMPT_REGISTRY["general"].version, "erp-readonly-v11")
+		self.assertEqual(PROMPT_REGISTRY["general"].version, "erp-readonly-v12")
 		self.assertIn("不能声称“唯一匹配”", PROMPT_REGISTRY["general"].text)
 		self.assertIn("resolution_status=resolved", PROMPT_REGISTRY["general"].text)
 		self.assertIn("禁止退回通用欢迎语", PROMPT_REGISTRY["general"].text)
 		self.assertIn("中文单据类型", PROMPT_REGISTRY["general"].text)
+
+	def test_followups_answer_the_question_without_repeating_report_cards(self):
+		for scenario in ("general", "report_summary", "product_search", "order_query"):
+			prompt = PROMPT_REGISTRY[scenario].text
+			self.assertIn("第一句直接给判断", prompt)
+			self.assertNotIn("采购额比销售额", prompt)
+			self.assertIn("追问只补充新信息", prompt)
+			self.assertIn("无需重报公司、日期和报表名称", prompt)
+			self.assertIn("注明公司和完整起止日期", prompt)
+			self.assertIn("不能把假设说成用户实际发生的事", prompt)
+			self.assertNotIn("必须明确复述该公司和完整日期范围", prompt)
+
+	def test_report_explanations_have_their_own_examples_and_scope(self):
+		report = PROMPT_REGISTRY["report_summary"]
+		self.assertEqual(report.version, "erp-report-v13")
+		self.assertIn("这期进的货和这期卖掉的货", report.text)
+		self.assertIn("不能假定", report.text)
+		self.assertNotIn("<经营报表>", PROMPT_REGISTRY["product_search"].text)
 
 	def test_draft_prompt_version_rejects_stale_client_version(self):
 		request = ChatRequest(

@@ -2,7 +2,7 @@
 
 ## 2026-12-29 查询筛选操作
 
-现有十条查询均未要求清空筛选。预期及回放按 erp-intent-v10 显式返回 query_context_operations，reset=false 且 clear_fields=[]。缺失、错误清空和意外重置均不能通过。新增清除条件用例时按原文逐项指定。旧数据集报告仅用于历史核对。
+现有十条查询均未要求清空筛选。预期及回放按 erp-intent-v15 对需要分析或其他字段的请求指定 catalog_presentation=answer，显式返回 query_context_operations，reset=false 且 clear_fields=[]。缺失、错误清空和意外重置均不能通过。新增清除条件用例时按原文逐项指定。旧数据集报告仅用于历史核对。
 
 ## 2026-12-29 草稿与证据
 

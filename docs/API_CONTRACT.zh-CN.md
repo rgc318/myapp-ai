@@ -1,5 +1,14 @@
 # 内部 API 契约
 
+## 2026-12-29 单草稿修改建议
+
+POST /internal/v1/drafts/revision 需要内部服务令牌。沿用原四类草稿的 scenario、模型选择、配额和结构化能力校验，单独协商 draft-revision-v1。请求只接受一个 user 文本消息，context 传 header_fields、line_fields、row_count。返回 draft.changes 数组，每条有 field、row、value，表头行号为 null，明细从 1 开始，值为用户原文字符串。需要澄清时返回空数组和 clarification。提示和响应契约纳入发布清单。此端点没有工具或业务写入能力。
+
+
+## 2026-12-29 初始库存成本
+
+product-setup-draft-v11 的 patch.opening_valuation_rate 只接受明确给出的每库存基准单位实际入库成本。缺失或单位不符返回 null，明确免费填 0。不得从售价或采购参考价推导，也不得由成本生成价格表。模型生成候选，Frappe 重新校验，正式执行仍由用户确认。
+
 ## 2026-12-29 Agent 回答与耗时
 
 工具预算用尽或仅修正回答时，保留工具历史和结果，省略 tools 与 tool_choice。若此时模型仍要求工具，拒绝执行。流式接收的正文在完整性检查、敏感内容检查、事实核验及输出检查点保存后发送，失败不记录残缺正文。first_token_ms 从本次 Agent 执行开始计至首次可发正文，包含工具和检查点等待，不含排队、加载恢复检查点及浏览器网络时间。已完成的正文重放记 0。旧值只覆盖末次模型耗时，不能直接比较。
@@ -38,7 +47,7 @@ Frappe 的新只读入口复用现有 Agent 请求和工具协议。AgentEngine 
 
 单次 AgentEngine 调用的非流式决策与后续 SSE 建连共享最多一次瞬时重试，受 provider_max_attempts 进一步限制。仅限建立连接失败及可重试 HTTP 状态，读取超时和已开始的流均不重放。显式恢复会建立新的调用预算。该限制不覆盖独立模型代理内部重试或独立草稿服务。
 
-当前 `erp-intent-v10` 继承v8的可空 `action_contract`（`ai-action-contract-v1`），保留 execute_request/inquire/negate/clarify、原始 operations、target_count 和 has_preserve_targets，以及 `product_targets[]` 与 `preserve_product_targets[]`（各最多 20 项，每项 query + 当前原文连续 evidence）。商品 enable/disable/delete 仍识别为 `product_setup_draft` 意图，由 Backend 将完整契约路由到独立人工确认计划；模型不能直接执行、生成确认或把 delete/cancel/merge 改成 update。缺少完整目标或当前证据时 Backend 失败关闭。
+当前 `erp-intent-v15` 继承v8的可空 `action_contract`（`ai-action-contract-v1`），保留 execute_request/inquire/negate/clarify、原始 operations、target_count 和 has_preserve_targets，以及 `product_targets[]` 与 `preserve_product_targets[]`（各最多 20 项，每项 query + 当前原文连续 evidence）。商品 enable/disable/delete 仍识别为 `product_setup_draft` 意图，由 Backend 将完整契约路由到独立人工确认计划；模型不能直接执行、生成确认或把 delete/cancel/merge 改成 update。缺少完整目标或当前证据时 Backend 失败关闭。
 
 `query_context_operations` 包含 reset 与 clear_fields。意图生成预算同步/异步均为 4096 completion tokens，以容纳多目标证据；这是输出上限，不是每次固定消耗。Backend/Orchestrator版本兼容遵守下方协议协商规则。Schema 测试覆盖目标/保留序列化、空字段、未知确认字段和超量目标。
 
@@ -266,9 +275,11 @@ Orchestrator 在输入 Guardrail、包含待执行工具的模型决策、每个
 
 响应类型为 `text/event-stream`。普通 Chat 事件包括 `started`、`message_delta`、`warning`、`completed` 和 `error`；Agent 另外包含 `model_started`、`tool_started`、`tool_completed`，敏感工具暂停时包含 `approval_required`、`paused`。AgentEngine 内部使用 `run_started / output_delta / run_paused / run_completed` 等传输无关事件，HTTP 适配层保持现有 SSE 名称不变。工具结果后的模型步骤使用真实 LiteLLM SSE：若模型继续选择工具，Orchestrator 聚合完整工具参数后发出工具事件；若模型形成最终回答，则逐 delta 转发安全文本。Frappe Gateway 和反向代理必须关闭缓冲并允许长连接。`first_token_ms` 从最终生成请求开始计到首个可见内容 delta；流已开始输出后不跨模型续写。流在部分文本阶段中断时不持久化半段回答，恢复会从最近安全检查点重新生成完整回答。
 
-当前查询 Prompt 版本为 `erp-readonly-v11`。Agent 请求中的普通业务上下文继续失败关闭，只允许把白名单裁剪后的 `conversation-state-v2` typed entity references 放入 `<conversation_state>`；它们只能用于消解省略和生成精确工具参数，不能作为实时业务事实。商品工具 v2 接收核心词、查询变体、未确认假设和属性线索，并执行关键词与语义混合召回。工具返回 `clarification.required=true` 时，模型必须把结果表述为待确认候选：单候选询问用户是否正确，多候选请用户结合品牌、规格、口味或包装选择；不得擅自选择第一条或声称“唯一匹配”。工具成功后最终回答必须实际消费受控结果，不能退回通用欢迎语；商品返回条数与库存数量严格分离，单据摘要必须明确单据类型、状态筛选和返回数量。其他结构化明细仍由界面展示，模型只做简短摘要；结果覆盖状态不等同于业务健康。
+只读回答优先回应本轮问题。涉及实际数字或跨期比较时保留公司和起止日期，纯解释追问可以直接说明判断依据，不重复卡片中的报表数字。不得根据订单额或现金流推算实际利润，假设不能当作实际经营情况。
 
-当前草稿 Prompt 版本为 `sales-order-draft-v6`、`purchase-order-draft-v6`、`inventory-adjustment-draft-v3`、`product-setup-draft-v10`。商品使用 `target + patch` 分离旧实体身份与新值；订单使用 `target + header_patch + line_update_mode + line_changes`，默认保留未提及行，只有明确 `replace_all` 才整单替换；库存语义不足时 `adjustment_type=null`。每条 `ChatMessage.attachments` 最多 4 个，每项包含 `attachment_id / filename / mime_type / sha256 / width / height / data_base64`；Orchestrator 校验 base64、8MB 规范化后上限和 SHA-256，并在每个 OpenAI `image_url` 内容块前加入服务端生成的 `<image_attachment attachment_id="..." />` 文本标记，使结构化结果可以在 `evidence[].attachment_id` 中精确引用来源图片。
+通用、商品与单据查询使用 `erp-readonly-v12`。经营报表使用 `erp-report-v13`，在共享规则后增加经营解释示例。对方询问依据时优先说明指标之间的差别，保留原工具证据，不推断实际库存或盈亏。Agent 请求中的普通业务上下文继续失败关闭，只允许把白名单裁剪后的 `conversation-state-v2` typed entity references 放入 `<conversation_state>`；它们只能用于消解省略和生成精确工具参数，不能作为实时业务事实。商品工具 v2 接收核心词、查询变体、未确认假设和属性线索，并执行关键词与语义混合召回。工具返回 `clarification.required=true` 时，模型必须把结果表述为待确认候选：单候选询问用户是否正确，多候选请用户结合品牌、规格、口味或包装选择；不得擅自选择第一条或声称“唯一匹配”。工具成功后最终回答必须实际消费受控结果，不能退回通用欢迎语；商品返回条数与库存数量严格分离，单据摘要必须明确单据类型、状态筛选和返回数量。其他结构化明细仍由界面展示，模型只做简短摘要；结果覆盖状态不等同于业务健康。
+
+当前草稿 Prompt 版本为 `sales-order-draft-v6`、`purchase-order-draft-v6`、`inventory-adjustment-draft-v3`、`product-setup-draft-v11`。商品使用 `target + patch` 分离旧实体身份与新值；订单使用 `target + header_patch + line_update_mode + line_changes`，默认保留未提及行，只有明确 `replace_all` 才整单替换；库存语义不足时 `adjustment_type=null`。每条 `ChatMessage.attachments` 最多 4 个，每项包含 `attachment_id / filename / mime_type / sha256 / width / height / data_base64`；Orchestrator 校验 base64、8MB 规范化后上限和 SHA-256，并在每个 OpenAI `image_url` 内容块前加入服务端生成的 `<image_attachment attachment_id="..." />` 文本标记，使结构化结果可以在 `evidence[].attachment_id` 中精确引用来源图片。
 
 v5 订单命令的 `target.order_number/context_ref` 只定位原订单，`header_patch` 只保存明确表头修改，`header_patch.clear_fields` 专门表达清空销售备注、采购备注或供应商参考号，`line_changes[].target` 定位原行，`line_changes[].patch` 保存新值。`replace_all` 和新建订单只允许 add 行；替换商品或单位时 Backend 会重新解析计价基础。v7 商品命令同样禁止从 patch 反推 target。滚动迁移期 Schema 仍接受 v4 平铺字段，但 Prompt 不再正常输出这些兼容字段。
 
@@ -296,3 +307,17 @@ AI_STREAM_INCOMPLETE 表示未收到可确认的完整模型响应。客户端�
 仅在解析新的模型调用时，search_products 将单字符 1 至 8 的 ASCII 数字字符串转为整数，补齐 attributes 对象内缺失的可空属性。仍以原 Schema 校验字段名、类型、枚举、范围和目录约束。历史检查点、工具授权和业务查询继续使用原校验。工具描述变化会改变工具清单摘要。
 
 多种只读工具已执行且唯一核验问题为 tool_answer 时，若能由现有结果生成摘要，直接校验摘要并记录 deterministic_tool_answer。数字、范围等事实问题仍走一次禁用工具的改写，未通过核验不得输出。进入核验修正阶段时，内部流可发送仅含 type=verifying 的事件。客户端不得把该事件作为正文或完成通知。测试见 tests/test_agent_runtime.py。
+
+### 目录展示与否定范围
+
+erp-intent-v15 增加可选 catalog_presentation，兼容默认 answer。只列名称或排序时间的独立目录请求可返回 list。Backend 仅对新会话、自动模型、无附件且有多条商品引用的只读目录请求透传。Orchestrator 在策略、模型资格和运行限额检查后，以 erp-catalog-list-v1 返回数量及排序摘要，商品明细仍由 ERP 引用提供。流式接口此时只发 completed，回答阶段用量为零，意图解析仍消耗额度。固定模型、分析、追问、数据不全或缺少标记沿用原流程。
+
+明确请求准备单份受支持草稿且只否定正式提交时，execute_request 仅指准备草稿。禁止生成、咨询和作用域不明仍须分别识别。正式执行与权限校验不变。
+
+previous_list 表示针对上一批商品做分析。Backend 限定在同公司、相同目录排序及上轮可见商品范围，重新校验权限和结果集身份。数据集变化时须重新查询。此路径保留模型总结。
+
+v13 的 fact_projection 默认 null。模型可仅针对上一批已重新核对的商品返回 created_bounds，或为同一期间并列销售和采购订单金额选择 order_totals。回答阶段只读取已授权工具上下文，保留并列时间。不满足时间、范围、可见性、金额精度或数据完整性要求时沿用完整模型回答。固定模型和 Agent 不使用此路径。成功投影标记 erp-facts-v1，回答阶段不记模型成功和 token。
+
+v14 要求模型每次显式返回 query_context_operations，不清除条件时 reset=false、clear_fields=[]。只收紧生成 Schema，读取旧记录保留可空契约。新增商品描述与字面名称的区分，目录要求额外字段时用完整回答。search_products v6 说明如何分离核心词、描述属性和未确认假设，不改变参数结构。
+
+v15 在生成 Schema 的最后要求模型显式选择 fact_projection。full_answer 沿用常规回答路径，包括独立的目录展示决策。消费者仍兼容旧的 null，不能由空值推断可以跳过模型。固定集 10 条意图回放均不属于两种直接提取，对期望值和回放同时增加 full_answer，评分规则与阈值不变。

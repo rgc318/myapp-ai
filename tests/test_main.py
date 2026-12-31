@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from myapp_ai.main import (
 	_execute_governed,
 	_resolve_governed_policy,
 	_validated_prompt_request,
+	_verified_summary,
 	_with_requested_model,
 	_with_required_modalities,
 	_with_scenario_eligible_models,
@@ -58,6 +60,39 @@ class TestMain(TestCase):
 		finally:
 			app.dependency_overrides.clear()
 
+	def test_verified_summary_is_opt_in_and_preserves_governance(self):
+		context = {
+			"tool": "search_products", "company": "Demo", "catalog_presentation": "list",
+			"query_resolution": {"status": "resolved", "scope": "catalog_created"},
+			"products": [{"item_code": code, "created_at": "2026-01-01"} for code in ("A", "B")],
+		}
+		req = ChatRequest(messages=[ChatMessage(role="user", content="查最近新增的两个商品")],
+			user="test", company="Demo", scenario="product_search", context=context)
+		for changes in [
+			{"model_alias": "fixed"}, {"company": "Other"}, {"messages": req.messages * 2},
+			{"context": {**context, "catalog_presentation": "answer"}},
+			{"context": {**context, "products": [{}] * 2}},
+			{"context": {**context, "query_resolution": {"scope": "matching", "status": "resolved"}}},
+		]:
+			self.assertIsNone(_verified_summary(req.model_copy(update=changes), _settings(), _policy()))
+		guard = Mock()
+		with patch("myapp_ai.main._resolve_governed_policy", return_value=_policy()), patch(
+			"myapp_ai.main._runtime_guard", return_value=guard
+		), patch("myapp_ai.main._client_for_policy", side_effect=AssertionError("unexpected provider")):
+			for suffix in ("", "/stream"):
+				response = self.client.post("/internal/v1/chat" + suffix, json=req.model_dump(),
+					headers={"Authorization": "Bearer service-token"})
+				self.assertEqual(response.status_code, 200, response.text)
+				result = json.loads(response.text.removeprefix("data: "))
+				self.assertIn("创建时间从新到旧，查到 2 个", result["message"]["content"])
+				self.assertEqual(result["usage"]["total_tokens"], 0)
+				self.assertEqual(result["policy_code"], "general-prod")
+				if suffix:
+					self.assertEqual(result["type"], "completed")
+			self.assertEqual(guard.select_and_acquire.call_count, 2)
+			self.assertEqual(guard.release.call_count, 2)
+			self.assertFalse(guard.release.call_args.kwargs["success"])
+
 	def test_stream_agent_deadline_and_lease_cleanup(self):
 		path = "/internal/v1/agent/run/stream"
 		headers = {"Authorization": "Bearer service-token"}
@@ -95,10 +130,10 @@ class TestMain(TestCase):
 		payload = health(SimpleNamespace(app=app), _settings())
 
 		self.assertEqual(payload["protocol_version"], "ai-runtime-contract-v1")
-		self.assertEqual(payload["prompt_versions"]["general"], "erp-readonly-v11")
-		self.assertEqual(payload["prompt_versions"]["intent_parse"], "erp-intent-v10")
+		self.assertEqual(payload["prompt_versions"]["general"], "erp-readonly-v12")
+		self.assertEqual(payload["prompt_versions"]["intent_parse"], "erp-intent-v15")
 		self.assertEqual(payload["prompt_versions"]["sales_order_draft"], "sales-order-draft-v6")
-		self.assertEqual(payload["prompt_versions"]["product_setup_draft"], "product-setup-draft-v10")
+		self.assertEqual(payload["prompt_versions"]["product_setup_draft"], "product-setup-draft-v11")
 		self.assertEqual(payload["runtime_revision"], "unversioned")
 		self.assertEqual(payload["release_id"], "unversioned")
 		self.assertEqual(len(payload["prompt_manifest_sha256"]), 64)
@@ -123,7 +158,7 @@ class TestMain(TestCase):
 		self.assertEqual(payload["checks"]["runtime_governance"]["status"], "degraded")
 		self.assertEqual(
 			payload["scenarios"]["product_setup_draft"]["prompt_version"],
-			"product-setup-draft-v10",
+			"product-setup-draft-v11",
 		)
 		self.assertEqual(
 			payload["scenarios"]["product_setup_draft"]["schema_families"],
@@ -164,7 +199,7 @@ class TestMain(TestCase):
 			"message": "AI prompt contract version does not match the running orchestrator.",
 			"scenario": "product_setup_draft",
 			"received_version": "product-setup-draft-v6",
-			"expected_version": "product-setup-draft-v10",
+			"expected_version": "product-setup-draft-v11",
 		})
 
 	def test_new_runtime_contract_negotiates_schema_and_ignores_stale_prompt_revision(self):
@@ -182,7 +217,7 @@ class TestMain(TestCase):
 		)
 
 		self.assertEqual(validated.schema_version, "product-setup-draft-v1")
-		self.assertEqual(validated.prompt_version, "product-setup-draft-v10")
+		self.assertEqual(validated.prompt_version, "product-setup-draft-v11")
 
 	def test_new_runtime_contract_rejects_unsupported_protocol(self):
 		request = ChatRequest(
@@ -249,7 +284,7 @@ class TestMain(TestCase):
 
 		self.assertEqual(result.protocol_version, "ai-runtime-contract-v1")
 		self.assertEqual(result.schema_version, "chat-v1")
-		self.assertEqual(result.prompt_version, "erp-readonly-v11")
+		self.assertEqual(result.prompt_version, "erp-readonly-v12")
 		self.assertEqual(result.runtime_revision, "unversioned")
 		self.assertEqual(result.release_id, "unversioned")
 
@@ -750,7 +785,7 @@ class TestMain(TestCase):
 		self.assertEqual(caught.exception.detail["code"], "AI_PROMPT_VERSION_MISMATCH")
 		self.assertEqual(caught.exception.detail["scenario"], "general")
 		self.assertEqual(caught.exception.detail["received_version"], "erp-readonly-v4")
-		self.assertEqual(caught.exception.detail["expected_version"], "erp-readonly-v11")
+		self.assertEqual(caught.exception.detail["expected_version"], "erp-readonly-v12")
 
 	def test_blank_prompt_version_is_rejected_instead_of_silently_replaced(self):
 		request = ChatRequest(
@@ -783,6 +818,26 @@ class TestMain(TestCase):
 				})
 				self.assertEqual(response.status_code, 409)
 
+	def test_revision_requires_auth_and_negotiates_separate_schema(self):
+		path = "/internal/v1/drafts/revision"
+		headers = {"Authorization": "Bearer service-token"}
+		body = {"user": "test", "messages": [{"role": "user", "content": "修改数量"}],
+			"scenario": "purchase_order_draft", "protocol_version": "ai-runtime-contract-v1",
+			"supported_schema_versions": ["draft-revision-v1"]}
+		with patch("myapp_ai.main._execute_governed", new=AsyncMock(return_value={
+			"model": "test", "model_alias": "test", "trace_id": "t", "usage": {},
+			"draft": {"changes": [], "clarification": "请明确数量"},
+		})) as governed:
+			self.assertIn(self.client.post(path, json=body).status_code, (401, 403))
+			self.assertEqual(self.client.post(path, headers=headers, json={**body, "scenario": "general"}).status_code, 422)
+			self.assertEqual(self.client.post(path, headers=headers, json={**body,
+				"supported_schema_versions": ["purchase-order-draft-v1"]}).status_code, 409)
+			governed.assert_not_called()
+			response = self.client.post(path, headers=headers, json=body)
+			self.assertEqual(response.status_code, 200)
+			self.assertEqual(governed.call_args.args[1].schema_version, "draft-revision-v1")
+			self.assertEqual(response.json()["revision_contract"], "draft-revision-v1")
+
 	def test_structured_draft_provider_error_identifies_selected_model(self):
 		with patch(
 			"myapp_ai.main._execute_governed",
@@ -798,7 +853,7 @@ class TestMain(TestCase):
 					"messages": [{"role": "user", "content": "完善迪莫商品资料"}],
 					"user": "test@example.com",
 					"scenario": "product_setup_draft",
-					"prompt_version": "product-setup-draft-v10",
+					"prompt_version": "product-setup-draft-v11",
 				},
 			)
 
